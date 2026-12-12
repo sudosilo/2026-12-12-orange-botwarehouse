@@ -1,8 +1,8 @@
 Bot Warehouse pipeline notes
-Pass one (Core Builder), Dec 12 2026.
+Pass one (Core Builder) and pass two (scores pass), Dec 12 2026.
 
 What this is
-A single index.html with inline CSS and JS, no build step. It is a robot dropship warehouse game. The player places parts on a 12 by 16 grid, taps a part to configure it, and robots fill orders: pick an item from a shelf, carry it to the right packing station, and the packed item goes out to a shipping dock on a conveyor or by robot. The only score right now is the shipped counter in the top bar.
+A single index.html with inline CSS and JS, no build step. It is a robot dropship warehouse game. The player places parts on a 12 by 16 grid, taps a part to configure it, and robots fill orders: pick an item from a shelf, carry it to the right packing station, and the packed item goes out to a shipping dock on a conveyor or by robot. Pass two added modes, scoring, robot batteries, a campaign, rival warehouses and the Score Hub hook; see the scores pass section below.
 
 Layout of the file
 The script is one IIFE with these sections in order: constants and config, events, state, components, robots, stations conveyors shelves, orders, main loop, save and load, drawing, UI, input, HUD, boot. At the end it publishes window.BotWarehouse for later passes.
@@ -46,5 +46,27 @@ Hook orderShipped to score each order, using order.created, order.deadline and S
 For the design pass
 All drawing lives in drawComp, drawItem, drawRobot and draw. Colors for products and packing are in SKUS and PACKS. Sound cues map to events: itemPicked, itemDropped, stationDone, orderShipped, orderCreated, itemLost, componentPlaced. The top bar title, the hint box and the tray labels are the text to theme. Story, canon and protagonist have no hooks yet; the hint div and toast are the current text surfaces.
 
+Scores pass (pass two)
+The file now has two script blocks. The first is the core. The second, after it, is the scores module; it only talks to the core through window.BotWarehouse and publishes BotWarehouse.scores.
+
+Core changes made for this pass: CFG gained skuPool and packMix (limit what orders ask for), battery, batteryMax, drainPerCell, carryDrain, chargeRate, lowBattery, readyBattery, deadSpeed. Each robot has battery. step() drains battery by cells driven (more while carrying) and adds to S.powerUsed; chargeRobot() refills a robot parked on its own dock with no task. assignTask() keeps a docked robot charging until readyBattery and sends an idle robot under lowBattery home. A robot at zero battery crawls at deadSpeed. drawRobot draws a battery bar when battery mode is on. resetGame(useStarter, layoutFn) takes an optional layout function; with one, the state is marked noSave so level layouts never overwrite the player's saved build. BotWarehouse.setResetHandler(fn) lets a mode take over the Reset button (it restarts the current run). New events: batteryEmpty(robot), batteryFull(robot).
+
+Modes: Free build (no clock, layout is saved, nothing posted). Marathon (no open order cap, orders speed up from one per 7 seconds toward one per 2.2 seconds, run ends when the backlog reaches 30). Battery marathon (marathon with batteries on; power used costs 0.5 points per unit). Campaign (five levels in LEVELS: Label day, Bags too, Full mix, Low power, Peak season; each loads its own sparse layout, limits robot docks, limits products and packing types, runs on a game clock, and must ship a target count; levels four and five use batteries; the game pauses at each level intro so the player can build first). Marathon modes start from the player's saved free build layout.
+
+Scoring: each shipped order scores 100 plus up to 100 more for time left before its deadline (deadline is 90 game seconds), or 25 if late. Battery modes subtract the power penalty. finalScore() gives the live score. Campaign total is the sum of cleared level scores.
+
+Rivals: RIVALS holds four made up warehouses (Depot Seven, Cratefield Hub, North Dock Nine, Night Shift Bay). Their shipped counts are a share of the orders generated this run with a small wobble, so they scale with any mode. standings() and myRank() rank the player against them. Shown in the run bar and in the Modes and result panels.
+
+Score Hub: the module loads the shared score SDK from 2026-10-30-orange-scores.vercel.app/sdk.js and posts with Scores.submit({game, tag, score}) using a 3 letter tag the player sets in the panel. Boards: botwarehouse-marathon, botwarehouse-battery, botwarehouse-campaign (campaign posts the total after level five, or when the player taps Post campaign total after a miss). Marathon modes post automatically at run end when a tag is saved. sudosilo.github.io is already on the hub's allowed origins. These three boards are not registered in the hub yet, so until they are the hub answers unknown_game and the game keeps the score locally and says so. Registering means adding three lines to api/_games.js in the scores repo, for example: 'botwarehouse-marathon': { name: 'Bot Warehouse Marathon', max: 5000000, perSecond: 2000 }, and the same shape for botwarehouse-battery (Bot Warehouse Battery Marathon) and botwarehouse-campaign (Bot Warehouse Campaign). perSecond is generous because the game runs at up to 4x speed.
+
+Local saves added: botwarehouse.best.v1 (best per mode), botwarehouse.campaign.v1 (unlocked level and best per level), botwarehouse.tag.
+
+Run UI: a run bar under the top bar shows the mode or level, then timer or backlog, score, power and rank in the hudExtra span, plus a Modes button. A panel div (#panel, separate from the part sheet) shows the Modes list, level intros and results.
+
+New events from the scores module: runStarted(run), runEnded({run, result}), scored({order, points, total}), hubSubmitted(response).
+
+For the design pass (pass three)
+Sound cues to add on top of the earlier list: scored, runEnded (win or miss from result.cleared), batteryEmpty, batteryFull, level intro and Start. Visual polish targets: run bar, #panel (modes, intro, result), the battery bar in drawRobot, and the rivals table. Theme and vocabulary: mode names in MODE_NAMES, level names in LEVELS, rival names in RIVALS, and the panel texts in showModes, showLevelIntro and showResult; the story and protagonist can live in the level intros and result lines. Keep the light theme and do not add any automatic camera movement.
+
 Known limits left on purpose
-Robots pass through each other. Robots never pick items off conveyors. Items that reach a dead end belt wait there forever. Orders have a deadline field but nothing happens when it passes.
+Robots pass through each other. Robots never pick items off conveyors. Items that reach a dead end belt wait there forever. A late order still ships but scores only 25. Score Hub boards need registering before posts are accepted.

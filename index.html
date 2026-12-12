@@ -35,6 +35,18 @@ button.danger{color:var(--warn);border-color:#e8b7b0}
 #sheet .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
 #sheet .muted{color:var(--muted)}
 .skubtn{display:flex;align-items:center;gap:5px}
+#runbar{display:flex;align-items:center;gap:8px;padding:4px 8px;background:#fffdf7;border-bottom:1px solid var(--line);font-size:12px;min-height:32px}
+#modeName{font-weight:700}
+#hudExtra{flex:1;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#panel{position:absolute;left:8px;right:8px;top:8px;background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px;box-shadow:0 4px 18px rgba(0,0,0,.14);display:none;font-size:13px;max-height:calc(100% - 16px);overflow:auto;z-index:5}
+#panel h3{margin:0 0 6px;font-size:16px}
+#panel h4{margin:10px 0 4px;font-size:13px}
+#panel .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:6px 0}
+#panel .muted{color:var(--muted)}
+#panel table{width:100%;border-collapse:collapse;font-size:12px}
+#panel td{padding:3px 4px;border-bottom:1px solid #f0ebe0}
+#panel tr.me td{font-weight:700;color:var(--accent)}
+#panel input{font:inherit;width:70px;text-transform:uppercase;padding:5px;border:1px solid var(--line);border-radius:6px}
 #toast{position:absolute;left:50%;top:10px;transform:translateX(-50%);background:#2b2b2b;color:#fff;font-size:12px;padding:6px 12px;border-radius:14px;opacity:0;transition:opacity .25s;pointer-events:none;white-space:nowrap}
 </style>
 </head>
@@ -42,18 +54,19 @@ button.danger{color:var(--warn);border-color:#e8b7b0}
 <div id="app">
   <div id="top">
     <div id="title">Bot Warehouse</div>
-    <span id="hudExtra" class="stat"></span>
     <span class="stat">Shipped <b id="shippedCount">0</b></span>
     <span class="stat">Open <b id="openCount">0</b></span>
     <button id="pauseBtn">Pause</button>
     <button id="speedBtn">1x</button>
     <button id="resetBtn" class="danger">Reset</button>
   </div>
+  <div id="runbar"><span id="modeName">Free build</span><span id="hudExtra"></span><button id="modeBtn">Modes</button></div>
   <div id="orders"></div>
   <div id="stage">
     <canvas id="board"></canvas>
     <div id="hint">Orders come in at the top. Drag parts from the tray onto the floor, or pick a part and tap cells. Drag along the floor to lay conveyor. Tap a placed part to set it up. Tap here to close.</div>
     <div id="sheet"></div>
+    <div id="panel"></div>
     <div id="toast"></div>
   </div>
   <div id="palette"></div>
@@ -98,7 +111,17 @@ var CFG = {
   shelfMax: 12,
   stationQueue: 3,
   stationOut: 3,
-  thinkEvery: 0.25      // idle robot replan interval
+  thinkEvery: 0.25,     // idle robot replan interval
+  skuPool: null,        // array of sku indexes orders may use, null means skus on shelves
+  packMix: null,        // array of pack keys orders may use, null means all
+  battery: false,       // battery mode on or off
+  batteryMax: 100,
+  drainPerCell: 1.5,    // battery per cell driven
+  carryDrain: 1.5,      // drain multiplier while carrying
+  chargeRate: 30,       // battery per second while parked on its dock
+  lowBattery: 25,       // below this an idle robot heads home
+  readyBattery: 60,     // a docked robot waits until charged to this
+  deadSpeed: 0.3        // speed multiplier at zero battery
 };
 var SAVE_KEY = 'botwarehouse.layout.v1';
 
@@ -111,7 +134,7 @@ function emit(ev, data){ (listeners[ev] || []).forEach(function(f){ try{ f(data)
 var S;
 function newState(){
   return {cols:COLS, rows:ROWS, grid:new Array(COLS*ROWS).fill(null), comps:{}, robots:[], items:{},
-    orders:[], shipped:0, time:0, nextId:1, orderTimer:2, paused:false, speed:1};
+    orders:[], shipped:0, time:0, nextId:1, orderTimer:2, paused:false, speed:1, powerUsed:0, noSave:false};
 }
 function nid(){ return S.nextId++; }
 function inGrid(x,y){ return x>=0 && y>=0 && x<COLS && y<ROWS; }
@@ -177,7 +200,7 @@ function resetItem(itemId){
 /* ---------- robots ---------- */
 function spawnRobot(dock){
   var r = {id:nid(), dockId:dock.id, x:dock.x, y:dock.y, path:null, task:null, carry:null,
-    stuck:false, retry:0, waitT:0, think:0, homeFail:-99};
+    stuck:false, retry:0, waitT:0, think:0, homeFail:-99, battery:CFG.batteryMax};
   S.robots.push(r); emit('robotSpawned', r); return r;
 }
 function accessCells(c){
@@ -220,6 +243,12 @@ function canAutoFlush(c){
   return !!(n && (n.type==='conveyor' || n.type==='ship'));
 }
 function assignTask(r){
+  if(CFG.battery){
+    var hd = S.comps[r.dockId];
+    var atDock = hd && Math.round(r.x)===hd.x && Math.round(r.y)===hd.y;
+    if(atDock && r.battery<CFG.readyBattery) return;
+    if(hd && !atDock && r.battery<CFG.lowBattery && S.time-r.homeFail>3){ r.task = {kind:'home', stage:'', target:hd.id}; r.path = null; return; }
+  }
   var ships = compsOf(function(c){ return c.type==='ship'; });
   // 1. carry packed items out of stations that have no conveyor or dock on their output side
   if(ships.length){
@@ -290,15 +319,30 @@ function giveUp(r){
   releaseTask(r);
 }
 function step(r, dt){
-  var d = CFG.robotSpeed*dt;
+  var slow = (CFG.battery && r.battery<=0) ? CFG.deadSpeed : 1;
+  var d = CFG.robotSpeed*dt*slow, moved = 0;
   while(d>0 && r.path.length){
     var tx = r.path[0][0], ty = r.path[0][1];
     var dx = tx-r.x, dy = ty-r.y, dist = Math.hypot(dx,dy);
-    if(dist<=d){ r.x=tx; r.y=ty; r.path.shift(); d-=dist; }
-    else { r.x += dx/dist*d; r.y += dy/dist*d; d=0; }
+    if(dist<=d){ r.x=tx; r.y=ty; r.path.shift(); d-=dist; moved+=dist; }
+    else { r.x += dx/dist*d; r.y += dy/dist*d; moved+=d; d=0; }
+  }
+  if(CFG.battery && moved>0){
+    var use = moved*CFG.drainPerCell*(r.carry?CFG.carryDrain:1);
+    var had = r.battery;
+    r.battery = Math.max(0, r.battery-use); S.powerUsed += use;
+    if(had>0 && r.battery<=0) emit('batteryEmpty', r);
+  }
+}
+function chargeRobot(r, dt){
+  var dk = S.comps[r.dockId];
+  if(!r.task && dk && r.x===dk.x && r.y===dk.y && r.battery<CFG.batteryMax){
+    r.battery = Math.min(CFG.batteryMax, r.battery+CFG.chargeRate*dt);
+    if(r.battery>=CFG.batteryMax) emit('batteryFull', r);
   }
 }
 function updateRobot(r, dt){
+  if(CFG.battery) chargeRobot(r, dt);
   if(!r.task){
     r.think -= dt; if(r.think>0) return;
     r.think = CFG.thinkEvery;
@@ -402,8 +446,9 @@ function shipItem(itemId){
 function genOrder(){
   if(S.orders.length>=CFG.maxOpen) return null;
   var skus = []; compsOf(function(c){ return c.type==='shelf'; }).forEach(function(c){ if(skus.indexOf(c.sku)<0) skus.push(c.sku); });
+  if(CFG.skuPool && CFG.skuPool.length) skus = CFG.skuPool.slice();
   if(!skus.length) skus = SKUS.map(function(_,i){ return i; });
-  var packs = Object.keys(PACKS);
+  var packs = (CFG.packMix && CFG.packMix.length) ? CFG.packMix.slice() : Object.keys(PACKS);
   var o = {id:nid(), sku:skus[rand(skus.length)], pack:packs[rand(packs.length)], created:S.time,
     deadline:S.time+CFG.orderDeadline, status:'queued', itemId:null, robotId:null};
   S.orders.push(o); emit('orderCreated', o); return o;
@@ -445,7 +490,7 @@ function frame(now){
 
 /* ---------- save and load ---------- */
 var saveTimer = null;
-function scheduleSave(){ clearTimeout(saveTimer); saveTimer = setTimeout(saveLayout, 400); }
+function scheduleSave(){ if(S && S.noSave) return; clearTimeout(saveTimer); saveTimer = setTimeout(saveLayout, 400); }
 function saveLayout(){
   try{
     var list = []; for(var k in S.comps){ var c = S.comps[k]; list.push({type:c.type, x:c.x, y:c.y, dir:c.dir, sku:c.sku}); }
@@ -468,9 +513,10 @@ function starterLayout(){
   for(var x=3;x<=10;x++) place('conveyor', x, 11, {dir:0});
   place('ship', 11, 11);
 }
-function resetGame(useStarter){
+function resetGame(useStarter, layoutFn){
   S = newState();
-  if(useStarter || !loadLayout()) starterLayout();
+  if(layoutFn){ S.noSave = true; layoutFn(place); }
+  else if(useStarter || !loadLayout()) starterLayout();
   selected = null; closeSheet();
   emit('reset', S);
 }
@@ -550,6 +596,11 @@ function drawRobot(ctx, r, t){
   ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(cx-rad*0.35, cy-rad*0.2, rad*0.14, 0, 7); ctx.arc(cx+rad*0.35, cy-rad*0.2, rad*0.14, 0, 7); ctx.fill();
   if(r.carry && S.items[r.carry]) drawItem(ctx, S.items[r.carry], cx, cy-rad*0.9, CELL*0.3);
   if(r.stuck) text(ctx, '!', cx+rad, cy-rad, CELL*0.4, '#c0392b', 800);
+  if(CFG.battery){
+    var bw = CELL*0.6, bh = Math.max(2, CELL*0.08), bx = cx-bw/2, by = cy+rad+2, f = r.battery/CFG.batteryMax;
+    ctx.fillStyle='#e3e0d8'; ctx.fillRect(bx, by, bw, bh);
+    ctx.fillStyle = f>0.5 ? '#3bb273' : f>0.2 ? '#f2a541' : '#c0392b'; ctx.fillRect(bx, by, bw*f, bh);
+  }
 }
 function draw(t){
   g.setTransform(DPR,0,0,DPR,0,0);
@@ -749,9 +800,10 @@ window.addEventListener('pointercancel', function(){ pdrag = null; ghost = null;
 
 document.getElementById('pauseBtn').addEventListener('click', function(){ S.paused = !S.paused; this.textContent = S.paused ? 'Play' : 'Pause'; this.classList.toggle('on', S.paused); });
 document.getElementById('speedBtn').addEventListener('click', function(){ S.speed = S.speed===1?2:S.speed===2?4:1; this.textContent = S.speed+'x'; });
-var resetArm = 0;
+var resetArm = 0, resetHandler = null;
 document.getElementById('resetBtn').addEventListener('click', function(){
   var b = this;
+  if(Date.now()-resetArm < 2500 && resetHandler){ resetArm = 0; b.textContent='Reset'; resetHandler(); return; }
   if(Date.now()-resetArm < 2500){ resetArm = 0; b.textContent='Reset'; try{ localStorage.removeItem(SAVE_KEY); }catch(e){} resetGame(true); document.getElementById('pauseBtn').textContent='Pause'; document.getElementById('speedBtn').textContent='1x'; toast('Warehouse reset'); return; }
   resetArm = Date.now(); b.textContent = 'Sure?';
   setTimeout(function(){ if(resetArm){ b.textContent='Reset'; } }, 2500);
@@ -789,9 +841,256 @@ requestAnimationFrame(frame);
 window.BotWarehouse = {
   get state(){ return S; }, CFG:CFG, SKUS:SKUS, PACKS:PACKS, TYPES:TYPES, DIRS:DIRS,
   on:on, emit:emit, place:place, removeAt:removeAt, moveComp:moveComp, genOrder:genOrder, shipItem:shipItem,
-  reset:resetGame, toast:toast, hudExtra:document.getElementById('hudExtra'),
+  reset:resetGame, toast:toast, hudExtra:document.getElementById('hudExtra'), starterLayout:starterLayout,
+  setResetHandler:function(fn){ resetHandler = fn; },
   draw:{comp:drawComp, item:drawItem, robot:drawRobot}
 };
+})();
+</script>
+<script>
+/* ---------- scores pass: modes, battery runs, campaign, rivals, Score Hub ---------- */
+(function(){
+'use strict';
+var BW = window.BotWarehouse, CFG = BW.CFG;
+var HUB_SDK = 'https://2026-10-30-orange-scores.vercel.app/sdk.js';
+var BOARDS = {marathon:'botwarehouse-marathon', battery:'botwarehouse-battery', campaign:'botwarehouse-campaign'};
+var MODE_NAMES = {free:'Free build', marathon:'Marathon', battery:'Battery marathon', campaign:'Campaign'};
+var BACKLOG_LIMIT = 30;
+var POWER_PENALTY = 0.5;      // points lost per unit of battery used, battery modes only
+var BASE = {orderEvery:CFG.orderEvery, maxOpen:CFG.maxOpen, orderDeadline:CFG.orderDeadline, battery:false, skuPool:null, packMix:null};
+var RIVALS = [
+  {name:'Depot Seven', f:0.55},
+  {name:'Cratefield Hub', f:0.72},
+  {name:'North Dock Nine', f:0.86},
+  {name:'Night Shift Bay', f:0.97}
+];
+function lv(name, time, target, every, skus, packs, docks, battery, layout){ return {name:name, time:time, target:target, every:every, skus:skus, packs:packs, docks:docks, battery:battery, layout:layout}; }
+function shelvesFor(n){ return function(place){ for(var i=0;i<n;i++) place('shelf', 3+i, 2, {sku:i}); place('dock', 1, 7); place('ship', 11, 11); }; }
+var LEVELS = [
+  lv('Label day', 150, 10, 8, [0,1], ['label'], 2, false, shelvesFor(2)),
+  lv('Bags too', 180, 16, 7, [0,1,2], ['label','bag'], 3, false, shelvesFor(3)),
+  lv('Full mix', 180, 20, 6, [0,1,2,3], ['label','bag','wrap'], 3, false, shelvesFor(4)),
+  lv('Low power', 180, 18, 6, [0,1,2,3,4], ['label','bag','wrap'], 4, true, shelvesFor(5)),
+  lv('Peak season', 240, 36, 4, [0,1,2,3,4,5], ['label','bag','wrap'], 5, true, shelvesFor(6))
+];
+var RUN = null;
+
+/* storage */
+function load(k, d){ try{ var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }
+function save(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+var bests = load('botwarehouse.best.v1', {});
+var camp = load('botwarehouse.campaign.v1', {unlocked:0, levelBest:[]});
+var tag = load('botwarehouse.tag', '');
+
+/* Score Hub client, loaded once; the game runs fine without it */
+(function(){ var sc = document.createElement('script'); sc.src = HUB_SDK; sc.async = true; document.head.appendChild(sc); })();
+function hub(){ return window.Scores || null; }
+
+/* helpers */
+function S(){ return BW.state; }
+function restoreCfg(){ for(var k in BASE) CFG[k] = BASE[k]; }
+function syncControls(){
+  var pb = document.getElementById('pauseBtn'), sb = document.getElementById('speedBtn');
+  pb.textContent = S().paused ? 'Play' : 'Pause'; pb.classList.toggle('on', S().paused);
+  sb.textContent = S().speed+'x';
+}
+function fmtTime(sec){ sec = Math.max(0, Math.ceil(sec)); var m = Math.floor(sec/60), s = sec%60; return m+':'+(s<10?'0':'')+s; }
+function powerPenalty(){ return CFG.battery ? Math.floor(S().powerUsed*POWER_PENALTY) : 0; }
+function finalScore(){ return RUN ? Math.max(0, RUN.orderPts - powerPenalty()) : 0; }
+function rivalShipped(i){
+  if(!RUN) return 0;
+  var wob = Math.sin(S().time/9 + i*1.7)*0.6;
+  return Math.max(0, Math.min(RUN.generated, Math.floor(RUN.generated*RIVALS[i].f + wob)));
+}
+function standings(){
+  var rows = RIVALS.map(function(r,i){ return {name:r.name, shipped:rivalShipped(i), me:false}; });
+  rows.push({name:'Your warehouse', shipped:S().shipped, me:true});
+  rows.sort(function(a,b){ return b.shipped-a.shipped || (a.me?-1:b.me?1:0); });
+  return rows;
+}
+function myRank(){ var st = standings(); for(var i=0;i<st.length;i++) if(st[i].me) return i+1; return st.length; }
+
+/* runs */
+function startRun(mode, level){
+  restoreCfg();
+  var prevTotal = (RUN && RUN.mode==='campaign' && mode==='campaign') ? (level===RUN.level ? RUN.startTotal : RUN.campaignTotal) : 0;
+  var keepSpeed = S() ? S().speed : 1;
+  if(mode==='campaign'){
+    var L = LEVELS[level];
+    CFG.orderEvery = L.every; CFG.skuPool = L.skus; CFG.packMix = L.packs; CFG.battery = L.battery;
+    BW.reset(false, L.layout);
+  } else {
+    if(mode==='marathon' || mode==='battery'){ CFG.maxOpen = Infinity; CFG.battery = (mode==='battery'); }
+    BW.reset(false);
+  }
+  RUN = {mode:mode, level:level||0, orderPts:0, onTime:0, late:0, generated:0, ended:false, submitted:false, campaignTotal:prevTotal, startTotal:prevTotal, result:null};
+  S().speed = keepSpeed;
+  BW.setResetHandler(mode==='free' ? null : function(){ startRun(RUN.mode, RUN.level); BW.toast('Run restarted'); });
+  if(hub() && BOARDS[mode]) hub().start(BOARDS[mode]);
+  if(mode==='campaign'){ S().paused = true; showLevelIntro(); }
+  else { hidePanel(); if(mode!=='free') BW.toast(MODE_NAMES[mode]+' started'); }
+  syncControls(); renderBar();
+  BW.emit('runStarted', RUN);
+}
+function endRun(){
+  if(!RUN || RUN.ended) return;
+  RUN.ended = true; S().paused = true; syncControls();
+  var sc = finalScore();
+  var L = RUN.mode==='campaign' ? LEVELS[RUN.level] : null;
+  var res = {score:sc, shipped:S().shipped, power:Math.floor(S().powerUsed), rank:myRank(), cleared:false};
+  if(L){
+    res.cleared = S().shipped>=L.target;
+    if(res.cleared){
+      RUN.campaignTotal += sc;
+      camp.levelBest[RUN.level] = Math.max(camp.levelBest[RUN.level]||0, sc);
+      camp.unlocked = Math.max(camp.unlocked, Math.min(LEVELS.length-1, RUN.level+1));
+      save('botwarehouse.campaign.v1', camp);
+    }
+  }
+  var key = RUN.mode==='campaign' ? 'campaign' : RUN.mode;
+  var boardScore = RUN.mode==='campaign' ? RUN.campaignTotal : sc;
+  res.best = bests[key]||0;
+  if(boardScore>res.best){ bests[key] = boardScore; save('botwarehouse.best.v1', bests); res.newBest = true; }
+  RUN.result = res;
+  BW.emit('runEnded', {run:RUN, result:res});
+  var campaignDone = L && res.cleared && RUN.level===LEVELS.length-1;
+  if((RUN.mode==='marathon' || RUN.mode==='battery' || campaignDone) && tag) submit();
+  showResult();
+}
+function submit(){
+  if(!RUN || RUN.submitted) return;
+  var board = BOARDS[RUN.mode]; if(!board) return;
+  var score = RUN.mode==='campaign' ? RUN.campaignTotal : finalScore();
+  if(score<1){ RUN.hubMsg = 'Nothing to post yet.'; return; }
+  RUN.submitted = true;
+  if(!hub()){ RUN.hubMsg = 'Score Hub is not reachable, kept here only.'; showResult(); return; }
+  RUN.hubMsg = 'Posting to Score Hub...';
+  hub().submit({game:board, tag:tag, score:score}).then(function(r){
+    RUN.hubMsg = r && r.ok ? ('Posted to Score Hub'+(r.rank?(', rank '+r.rank):'')+'.') : ('Score Hub did not take it ('+((r&&r.error)||'offline')+'). Kept here.');
+    BW.emit('hubSubmitted', r);
+    if(panel.dataset.view==='result') showResult();
+  });
+}
+
+/* scoring and rules */
+BW.on('orderCreated', function(){ if(RUN) RUN.generated++; });
+BW.on('orderShipped', function(e){
+  if(!RUN || RUN.ended || !e.order) return;
+  var o = e.order, left = o.deadline - S().time;
+  var pts = left>=0 ? 100 + Math.round(100*left/CFG.orderDeadline) : 25;
+  if(left>=0) RUN.onTime++; else RUN.late++;
+  RUN.orderPts += pts;
+  BW.emit('scored', {order:o, points:pts, total:finalScore()});
+});
+BW.on('componentPlaced', function(c){
+  if(!RUN || RUN.mode!=='campaign' || c.type!=='dock') return;
+  var max = LEVELS[RUN.level].docks;
+  var n = Object.keys(S().comps).filter(function(k){ return S().comps[k].type==='dock'; }).length;
+  if(n>max){ BW.removeAt(c.x, c.y); BW.toast('This level allows '+max+' robots'); }
+});
+BW.on('tick', function(){
+  if(!RUN || RUN.ended) return;
+  var st = S();
+  if(RUN.mode==='marathon' || RUN.mode==='battery'){
+    CFG.orderEvery = Math.max(2.2, BASE.orderEvery - st.time/60);
+    if(st.orders.length>=BACKLOG_LIMIT) endRun();
+  } else if(RUN.mode==='campaign'){
+    if(st.time>=LEVELS[RUN.level].time) endRun();
+  }
+});
+
+/* run bar */
+var modeNameEl = document.getElementById('modeName');
+function renderBar(){
+  if(!RUN) return;
+  var st = S(), parts = [];
+  if(RUN.mode==='campaign'){
+    var L = LEVELS[RUN.level];
+    modeNameEl.textContent = 'Level '+(RUN.level+1);
+    parts.push(fmtTime(L.time-st.time)+' left', st.shipped+' of '+L.target);
+  } else modeNameEl.textContent = MODE_NAMES[RUN.mode];
+  if(RUN.mode==='marathon' || RUN.mode==='battery') parts.push('Backlog '+st.orders.length+' of '+BACKLOG_LIMIT);
+  parts.push('Score '+finalScore());
+  if(CFG.battery) parts.push('Power '+Math.floor(st.powerUsed));
+  if(RUN.mode!=='free') parts.push('Rank '+myRank()+' of '+(RIVALS.length+1));
+  BW.hudExtra.textContent = parts.join('  ');
+}
+setInterval(renderBar, 250);
+
+/* panel */
+var panel = document.getElementById('panel');
+function hidePanel(){ panel.style.display='none'; panel.dataset.view=''; }
+function el(tag, txt, cls){ var e = document.createElement(tag); if(txt!=null) e.textContent = txt; if(cls) e.className = cls; return e; }
+function button(label, fn, cls){ var b = el('button', label, cls); b.addEventListener('click', fn); return b; }
+function rowOf(){ var r = el('div', null, 'row'); for(var i=0;i<arguments.length;i++) r.appendChild(arguments[i]); return r; }
+function tagRow(){
+  var inp = el('input'); inp.maxLength = 3; inp.value = tag; inp.placeholder = 'ABC';
+  inp.addEventListener('input', function(){ tag = inp.value.toUpperCase().replace(/[^A-Z0-9 ]/g,'').slice(0,3); inp.value = tag; save('botwarehouse.tag', tag); });
+  return rowOf(el('span', 'Your tag', 'muted'), inp);
+}
+function standingsTable(){
+  var t = el('table');
+  standings().forEach(function(r,i){ var tr = el('tr', null, r.me?'me':''); tr.appendChild(el('td', String(i+1))); tr.appendChild(el('td', r.name)); tr.appendChild(el('td', String(r.shipped))); t.appendChild(tr); });
+  return t;
+}
+function showModes(){
+  panel.innerHTML = ''; panel.dataset.view = 'modes'; panel.style.display = 'block';
+  panel.appendChild(el('h3', 'Modes'));
+  panel.appendChild(el('div', 'Free build has no clock. Marathon keeps sending orders faster until the backlog hits '+BACKLOG_LIMIT+'. Battery marathon adds robot batteries and power used costs points.', 'muted'));
+  panel.appendChild(rowOf(
+    button('Free build', function(){ startRun('free'); }),
+    button('Marathon'+(bests.marathon?' (best '+bests.marathon+')':''), function(){ startRun('marathon'); }),
+    button('Battery marathon'+(bests.battery?' (best '+bests.battery+')':''), function(){ startRun('battery'); })
+  ));
+  panel.appendChild(el('h4', 'Campaign'+(bests.campaign?' (best total '+bests.campaign+')':'')));
+  var cr = el('div', null, 'row');
+  LEVELS.forEach(function(L, i){
+    var b = button((i+1)+' '+L.name+(camp.levelBest[i]?' ('+camp.levelBest[i]+')':''), function(){ RUN = null; startRun('campaign', i); });
+    if(i>camp.unlocked) b.disabled = true;
+    cr.appendChild(b);
+  });
+  panel.appendChild(cr);
+  if(RUN && RUN.mode!=='free'){ panel.appendChild(el('h4', 'Rival warehouses')); panel.appendChild(standingsTable()); }
+  panel.appendChild(tagRow());
+  panel.appendChild(rowOf(button('Close', hidePanel)));
+}
+function showLevelIntro(){
+  var L = LEVELS[RUN.level];
+  panel.innerHTML = ''; panel.dataset.view = 'intro'; panel.style.display = 'block';
+  panel.appendChild(el('h3', 'Level '+(RUN.level+1)+': '+L.name));
+  var packs = L.packs.map(function(p){ return BW.PACKS[p].short.toLowerCase(); }).join(', ');
+  panel.appendChild(el('div', 'Ship '+L.target+' orders in '+fmtTime(L.time)+'. Orders need '+packs+'. Up to '+L.docks+' robots.'+(L.battery?' Robots run on batteries and power used costs points.':'')+' Build first, the clock starts when you tap Start.', 'muted'));
+  if(RUN.campaignTotal) panel.appendChild(el('div', 'Campaign total so far '+RUN.campaignTotal+'.'));
+  panel.appendChild(rowOf(button('Start', function(){ hidePanel(); S().paused = false; syncControls(); }, 'on'), button('Modes', showModes)));
+}
+function showResult(){
+  var res = RUN.result; if(!res) return;
+  var L = RUN.mode==='campaign' ? LEVELS[RUN.level] : null;
+  panel.innerHTML = ''; panel.dataset.view = 'result'; panel.style.display = 'block';
+  var title = L ? ('Level '+(RUN.level+1)+(res.cleared?' cleared':' missed')) : (MODE_NAMES[RUN.mode]+' over');
+  panel.appendChild(el('h3', title));
+  var lines = ['Score '+res.score+'. Shipped '+res.shipped+(L?' of '+L.target:'')+', '+RUN.onTime+' on time, '+RUN.late+' late.'];
+  if(CFG.battery) lines.push('Power used '+res.power+', costing '+powerPenalty()+' points.');
+  if(L) lines.push('Campaign total '+RUN.campaignTotal+'.');
+  if(res.newBest) lines.push('New best.'); else if(res.best) lines.push('Best '+res.best+'.');
+  lines.forEach(function(t){ panel.appendChild(el('div', t)); });
+  panel.appendChild(el('h4', 'Rival warehouses')); panel.appendChild(standingsTable());
+  var board = BOARDS[RUN.mode], canPost = board && (!L || (res.cleared && RUN.level===LEVELS.length-1) || !res.cleared);
+  if(canPost){
+    panel.appendChild(tagRow());
+    if(RUN.hubMsg) panel.appendChild(el('div', RUN.hubMsg, 'muted'));
+    if(!RUN.submitted) panel.appendChild(rowOf(button(L && !res.cleared ? 'Post campaign total' : 'Post score', function(){ if(!tag){ BW.toast('Add a 3 letter tag first'); return; } submit(); showResult(); })));
+  }
+  var r = el('div', null, 'row');
+  if(L && res.cleared && RUN.level<LEVELS.length-1) r.appendChild(button('Next level', function(){ startRun('campaign', RUN.level+1); }, 'on'));
+  r.appendChild(button(L ? 'Retry level' : 'Play again', function(){ startRun(RUN.mode, RUN.level); }));
+  r.appendChild(button('Modes', showModes));
+  panel.appendChild(r);
+}
+document.getElementById('modeBtn').addEventListener('click', function(){ if(panel.dataset.view==='modes') hidePanel(); else showModes(); });
+
+startRun('free');
+BW.scores = {startRun:startRun, endRun:endRun, submit:submit, get run(){ return RUN; }, LEVELS:LEVELS, RIVALS:RIVALS, BOARDS:BOARDS, standings:standings, finalScore:finalScore, showModes:showModes};
 })();
 </script>
 </body>
