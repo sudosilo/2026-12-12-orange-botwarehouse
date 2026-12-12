@@ -1,0 +1,50 @@
+Bot Warehouse pipeline notes
+Pass one (Core Builder), Dec 12 2026.
+
+What this is
+A single index.html with inline CSS and JS, no build step. It is a robot dropship warehouse game. The player places parts on a 12 by 16 grid, taps a part to configure it, and robots fill orders: pick an item from a shelf, carry it to the right packing station, and the packed item goes out to a shipping dock on a conveyor or by robot. The only score right now is the shipped counter in the top bar.
+
+Layout of the file
+The script is one IIFE with these sections in order: constants and config, events, state, components, robots, stations conveyors shelves, orders, main loop, save and load, drawing, UI, input, HUD, boot. At the end it publishes window.BotWarehouse for later passes.
+
+Constants
+COLS 12, ROWS 16. DIRS is east, south, west, north as index 0 to 3. SKUS is six products, each with a name and color. PACKS is wrap, bag and label, each with name, short, color and time (seconds per item). TYPES lists the part types shelf, dock, conveyor, wrap, bag, label, ship, with walk (robots can drive over it) and station flags. CFG holds every tuning number: orderEvery, maxOpen, orderDeadline, robotSpeed, conveyorSpeed, restockEvery, shelfMax, stationQueue, stationOut, thinkEvery.
+
+State shape (BotWarehouse.state)
+cols, rows, grid (flat array of part ids or null, index y*COLS+x), comps (id to part), robots (array), items (id to item), orders (array of open orders only, shipped ones are removed), shipped (count), time (game seconds), nextId, orderTimer, paused, speed.
+
+Part shapes
+Every part has id, type, x, y, dir. Shelf adds sku, stock, reserved (stock promised to robots), restock (timer). Stations (wrap, bag, label) add queue (item ids waiting), busy (item id being packed), progress (0 to 1), out (packed item ids), outClaim (robots already heading over to collect). Conveyor adds item (one item id or null) and t (0 to 1 travel across the cell). Dock spawns exactly one robot. Ship has no extra fields.
+
+Robot shape
+id, dockId, x, y (floats in cells), path (array of [x,y] cells or null meaning replan), task, carry (item id or null), stuck, retry, waitT, think, homeFail. Task is one of: pick (stage shelf then station, orderId, shelfId), deliver (stage station then ship, stationId), home. task.target is the part id the robot is heading to.
+
+Item shape
+id, orderId, sku, pack, packed.
+
+Order shape
+id, sku, pack, created, deadline (created plus CFG.orderDeadline, not enforced yet), status, itemId, robotId. Status runs queued, picking, carrying, packing, packed, moving, shipped. orderReason(o) gives the text shown on the order chip, including blockers like needs shelf or needs wrap station.
+
+Flow
+tick(dt) runs every 50 ms of game time or less. It counts down orderTimer and calls genOrder, updates shelves (restock), conveyors, stations, then robots. updateRobot assigns work when idle (assignTask: first collect packed items from stations with no belt or dock on their output side, then pick the oldest queued order that has stock and a matching station, then go home). Paths come from pathToAny, a breadth first search to the nearest access cell of any candidate part. Stations push finished items out their dir side onto an empty conveyor or straight into a ship dock. Conveyors move one item each and hand it to the next conveyor, a ship dock, or a matching station if the item is unpacked. shipItem(itemId) removes the item and order and bumps shipped. Removing a part drops anything inside it and puts its order back to queued (resetItem).
+
+Events (BotWarehouse.on(name, fn))
+orderCreated(order), orderShipped({order, item}), taskAssigned({robot, order}), itemPicked({robot, item, shelf}), itemDropped({robot, item, station}), stationDone({station, item}), itemLost(item), restock(shelf), robotSpawned(robot), componentPlaced(part), componentRemoved(part), componentMoved(part), componentConfigured(part), reset(state), tick(dt).
+
+Public API (window.BotWarehouse)
+state (getter), CFG, SKUS, PACKS, TYPES, DIRS, on, emit, place(type,x,y,{dir,sku}), removeAt(x,y), moveComp(part,x,y), genOrder(), shipItem(itemId), reset(useStarter), toast(text), hudExtra (empty span in the top bar), draw.comp, draw.item, draw.robot.
+
+Save
+Layout only (type, x, y, dir, sku per part) in localStorage key botwarehouse.layout.v1. Stock, orders and shipped count are not saved. Reset in the top bar (tap twice) clears the save and loads the starter layout.
+
+Input
+Tray at the bottom: Select, Shelf, Robot, Belt, Ship, Wrap, Bag, Label, Turn, Erase. Drag a tray part onto the floor or pick it and tap cells. Belt tool paints conveyor as you drag and points each piece along the drag. Turn rotates the facing of new parts. Select tool: tap a part to open its sheet, drag a part to move it. The camera never moves or zooms on its own; the grid is fit to the screen on resize.
+
+For the scores pass
+Hook orderShipped to score each order, using order.created, order.deadline and S.time for late or on time scoring. Put the score display in BotWarehouse.hudExtra. Modes (marathon, campaign levels, NPC rival warehouse) can drive CFG.orderEvery and CFG.maxOpen, and can call reset and place to load level layouts. Robot fuel or battery belongs on the robot object, charged while standing on its dock (robot x,y equals dock x,y and task null); assignTask is the place to send low robots home. Shared score service hook goes on game over or on a timer from the tick event.
+
+For the design pass
+All drawing lives in drawComp, drawItem, drawRobot and draw. Colors for products and packing are in SKUS and PACKS. Sound cues map to events: itemPicked, itemDropped, stationDone, orderShipped, orderCreated, itemLost, componentPlaced. The top bar title, the hint box and the tray labels are the text to theme. Story, canon and protagonist have no hooks yet; the hint div and toast are the current text surfaces.
+
+Known limits left on purpose
+Robots pass through each other. Robots never pick items off conveyors. Items that reach a dead end belt wait there forever. Orders have a deadline field but nothing happens when it passes.
