@@ -35,6 +35,8 @@ button:active:not(:disabled){transform:translateY(1px)}
 .empty{font-size:12px;color:var(--muted)}
 #stage{flex:1;position:relative;min-height:0}
 #board{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:block}
+#zoombar{position:absolute;right:8px;bottom:8px;display:flex;flex-direction:column;gap:4px;z-index:3}
+#zoombar button{min-width:36px;padding:5px 6px;font-size:15px;background:rgba(255,255,255,.92)}
 #hint{position:absolute;left:8px;right:8px;top:8px;background:rgba(255,255,255,.95);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:12px;color:var(--muted)}
 #palette{display:grid;grid-template-columns:repeat(5,1fr);gap:5px;padding:6px 6px calc(6px + env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line);touch-action:none}
 .tool{display:flex;flex-direction:column;align-items:center;gap:2px;padding:4px 2px;font-size:10px;touch-action:none}
@@ -74,7 +76,8 @@ button:active:not(:disabled){transform:translateY(1px)}
   <div id="orders"></div>
   <div id="stage">
     <canvas id="board"></canvas>
-    <div id="hint">Orders show along the top. Drag parts from the tray onto the floor, or pick a part and tap cells. Drag along the floor to lay belt. Tap a placed part to set it up. Tap here to close.</div>
+    <div id="zoombar"><button id="zoomIn" aria-label="Zoom in">+</button><button id="zoomOut" aria-label="Zoom out">&minus;</button><button id="zoomFit">Fit</button></div>
+    <div id="hint">Orders show along the top. Drag parts from the tray onto the floor, or pick a part and tap cells. Drag along the floor to lay belt. Tap a placed part to set it up. Pinch, scroll or use the zoom buttons to look closer. Pickers walk faster along a belt and slower against it. Tap here to close.</div>
     <div id="sheet"></div>
     <div id="panel"></div>
     <div id="toast"></div>
@@ -131,7 +134,9 @@ var CFG = {
   chargeRate: 30,       // battery per second while parked on its dock
   lowBattery: 25,       // below this an idle robot heads home
   readyBattery: 60,     // a docked robot waits until charged to this
-  deadSpeed: 0.3        // speed multiplier at zero battery
+  deadSpeed: 0.3,       // speed multiplier at zero battery
+  beltWith: 1.8,        // picker speed multiplier walking a belt in its direction
+  beltAgainst: 0.5      // picker speed multiplier walking a belt against its direction
 };
 var SAVE_KEY = 'botwarehouse.layout.v1';
 
@@ -142,7 +147,8 @@ function emit(ev, data){ (listeners[ev] || []).forEach(function(f){ try{ f(data)
 
 /* ---------- state ---------- */
 var S;
-function newState(){
+function newState(cols, rows){
+  COLS = cols || 12; ROWS = rows || 16;
   return {cols:COLS, rows:ROWS, grid:new Array(COLS*ROWS).fill(null), comps:{}, robots:[], items:{},
     orders:[], shipped:0, time:0, nextId:1, orderTimer:2, paused:false, speed:1, powerUsed:0, noSave:false};
 }
@@ -219,17 +225,32 @@ function accessCells(c){
   DIRS.forEach(function(d){ var nx=c.x+d[0], ny=c.y+d[1]; if(walkable(nx,ny)) out.push([nx,ny]); });
   return out;
 }
-// Breadth first search from the robot to the nearest access cell of any candidate part.
+// Belts speed up a picker that walks with them and slow one that walks against them.
+// A step uses the belt it steps onto, or the belt it leaves when it steps off one.
+function dirIndex(dx, dy){ return Math.abs(dx)>=Math.abs(dy) ? (dx>=0?0:2) : (dy>=0?1:3); }
+function beltFactor(ax, ay, bx, by){
+  var c = compAt(bx,by); if(!c || c.type!=='conveyor') c = compAt(ax,ay);
+  if(!c || c.type!=='conveyor') return 1;
+  var d = dirIndex(bx-ax, by-ay);
+  if(c.dir===d) return CFG.beltWith;
+  if((c.dir+2)%4===d) return CFG.beltAgainst;
+  return 1;
+}
+// Cheapest path by travel time (Dijkstra on the grid), so pickers ride belts the right way when it pays.
 function pathToAny(r, cands){
   var goals = new Map();
   cands.forEach(function(c){ accessCells(c).forEach(function(a){ var k=a[1]*COLS+a[0]; if(!goals.has(k)) goals.set(k,c); }); });
   if(!goals.size) return null;
   var sx = Math.max(0,Math.min(COLS-1,Math.round(r.x))), sy = Math.max(0,Math.min(ROWS-1,Math.round(r.y)));
-  var start = sy*COLS+sx;
-  var prev = new Int16Array(COLS*ROWS).fill(-2); prev[start] = -1;
-  var q = [start];
-  for(var qi=0; qi<q.length; qi++){
-    var k = q[qi];
+  var start = sy*COLS+sx, N = COLS*ROWS;
+  var prev = new Int32Array(N).fill(-2), dist = new Float32Array(N).fill(Infinity), done = new Uint8Array(N);
+  prev[start] = -1; dist[start] = 0;
+  var heap = [[0,start]];
+  function push(e){ heap.push(e); var i=heap.length-1; while(i>0){ var p=(i-1)>>1; if(heap[p][0]<=e[0]) break; heap[i]=heap[p]; i=p; } heap[i]=e; }
+  function pop(){ var top=heap[0], last=heap.pop(); if(heap.length){ var i=0, n=heap.length; for(;;){ var l=2*i+1, rr=l+1, m=i; if(l<n && heap[l][0]<(m===i?last[0]:heap[m][0])) m=l; if(rr<n && heap[rr][0]<(m===i?last[0]:heap[m][0])) m=rr; if(m===i) break; heap[i]=heap[m]; i=m; } heap[i]=last; } return top; }
+  while(heap.length){
+    var e = pop(), k = e[1];
+    if(done[k]) continue; done[k] = 1;
     if(goals.has(k)){
       var path = [], p = k;
       while(p!==start){ path.push([p%COLS, (p/COLS)|0]); p = prev[p]; }
@@ -242,8 +263,9 @@ function pathToAny(r, cands){
       var nx = x+DIRS[i][0], ny = y+DIRS[i][1];
       if(!inGrid(nx,ny)) continue;
       var nk = ny*COLS+nx;
-      if(prev[nk]!==-2 || !walkable(nx,ny)) continue;
-      prev[nk] = k; q.push(nk);
+      if(done[nk] || !walkable(nx,ny)) continue;
+      var nd = dist[k] + 1/beltFactor(x,y,nx,ny);
+      if(nd < dist[nk]){ dist[nk] = nd; prev[nk] = k; push([nd,nk]); }
     }
   }
   return null;
@@ -330,13 +352,16 @@ function giveUp(r){
 }
 function step(r, dt){
   var slow = (CFG.battery && r.battery<=0) ? CFG.deadSpeed : 1;
-  var d = CFG.robotSpeed*dt*slow, moved = 0;
-  while(d>0 && r.path.length){
+  var tleft = dt, moved = 0; r.belt = 1;
+  while(tleft>0 && r.path.length){
     var tx = r.path[0][0], ty = r.path[0][1];
     var dx = tx-r.x, dy = ty-r.y, dist = Math.hypot(dx,dy);
     if(dist>0){ r.fx = dx/dist; r.fy = dy/dist; }
-    if(dist<=d){ r.x=tx; r.y=ty; r.path.shift(); d-=dist; moved+=dist; }
-    else { r.x += dx/dist*d; r.y += dy/dist*d; moved+=d; d=0; }
+    var bf = dist>0 ? beltFactor(Math.round(tx-Math.sign(dx)), Math.round(ty-Math.sign(dy)), tx, ty) : 1;
+    r.belt = bf;
+    var v = CFG.robotSpeed*slow*bf, d = v*tleft;
+    if(dist<=d){ r.x=tx; r.y=ty; r.path.shift(); tleft -= dist/v; moved+=dist; }
+    else { r.x += dx/dist*d; r.y += dy/dist*d; moved+=d; tleft=0; }
   }
   if(CFG.battery && moved>0){
     var use = moved*CFG.drainPerCell*(r.carry?CFG.carryDrain:1);
@@ -505,13 +530,14 @@ function scheduleSave(){ if(S && S.noSave) return; clearTimeout(saveTimer); save
 function saveLayout(){
   try{
     var list = []; for(var k in S.comps){ var c = S.comps[k]; list.push({type:c.type, x:c.x, y:c.y, dir:c.dir, sku:c.sku}); }
-    localStorage.setItem(SAVE_KEY, JSON.stringify({v:1, comps:list}));
+    localStorage.setItem(SAVE_KEY, JSON.stringify({v:1, cols:COLS, rows:ROWS, comps:list}));
   }catch(e){}
 }
 function loadLayout(){
   try{
     var raw = localStorage.getItem(SAVE_KEY); if(!raw) return false;
     var data = JSON.parse(raw); if(!data || !data.comps || !data.comps.length) return false;
+    if(data.cols && data.rows && (data.cols!==COLS || data.rows!==ROWS)){ S = newState(data.cols, data.rows); }
     data.comps.forEach(function(c){ place(c.type, c.x, c.y, {dir:c.dir, sku:c.sku}); });
     return true;
   }catch(e){ return false; }
@@ -524,24 +550,39 @@ function starterLayout(){
   for(var x=3;x<=10;x++) place('conveyor', x, 11, {dir:0});
   place('ship', 11, 11);
 }
-function resetGame(useStarter, layoutFn){
-  S = newState();
+function resetGame(useStarter, layoutFn, size){
+  S = newState(size && size.cols, size && size.rows);
+  ZOOM = 1; PANX = 0; PANY = 0;
   if(layoutFn){ S.noSave = true; layoutFn(place); }
   else if(useStarter || !loadLayout()) starterLayout();
   selected = null; closeSheet();
+  if(canvas) resize();
   emit('reset', S);
 }
 
 /* ---------- drawing ---------- */
 var canvas = document.getElementById('board'), g = canvas.getContext('2d');
-var DPR = 1, CELL = 20, OX = 0, OY = 0;
+var DPR = 1, CELL = 20, OX = 0, OY = 0, ZOOM = 1, PANX = 0, PANY = 0;
+// The floor fits the screen at zoom 1. Zoom and pan change only when the player pinches, scrolls, drags empty floor or taps the zoom buttons.
 function resize(){
   DPR = window.devicePixelRatio || 1;
   var w = canvas.clientWidth, h = canvas.clientHeight;
   canvas.width = Math.round(w*DPR); canvas.height = Math.round(h*DPR);
-  CELL = Math.floor(Math.min(w/COLS, h/ROWS));
-  OX = Math.floor((w-CELL*COLS)/2); OY = Math.floor((h-CELL*ROWS)/2);
+  var base = Math.min(w/COLS, h/ROWS);
+  ZOOM = Math.max(1, Math.min(ZOOM, 44/Math.max(1,base), 6));
+  CELL = Math.max(4, Math.floor(base*ZOOM));
+  var fw = CELL*COLS, fh = CELL*ROWS;
+  var mx = Math.max(0, (fw-w)/2 + CELL), my = Math.max(0, (fh-h)/2 + CELL);
+  PANX = Math.max(-mx, Math.min(mx, PANX)); PANY = Math.max(-my, Math.min(my, PANY));
+  OX = Math.floor((w-fw)/2 + PANX); OY = Math.floor((h-fh)/2 + PANY);
 }
+function zoomAt(f, cx, cy){
+  var r = canvas.getBoundingClientRect(), px = (cx==null ? r.width/2 : cx-r.left), py = (cy==null ? r.height/2 : cy-r.top);
+  var gx = (px-OX)/CELL, gy = (py-OY)/CELL;
+  ZOOM = ZOOM*f; resize();
+  PANX += px - (OX + gx*CELL); PANY += py - (OY + gy*CELL); resize();
+}
+function panBy(dx, dy){ PANX += dx; PANY += dy; resize(); }
 function rr(ctx, x, y, w, h, r){ ctx.beginPath(); ctx.moveTo(x+r,y); ctx.arcTo(x+w,y,x+w,y+h,r); ctx.arcTo(x+w,y+h,x,y+h,r); ctx.arcTo(x,y+h,x,y,r); ctx.arcTo(x,y,x+w,y,r); ctx.closePath(); }
 function text(ctx, s, x, y, size, color, weight){ ctx.fillStyle=color; ctx.font=(weight||600)+' '+Math.max(6,size)+'px system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText(s,x,y); }
 function arrowTri(ctx, cx, cy, s, dir, color){
@@ -606,6 +647,13 @@ function drawComp(ctx, c, px, py, s, t){
 }
 function drawRobot(ctx, r, t){
   var cx = OX+(r.x+0.5)*CELL, cy = OY+(r.y+0.5)*CELL, rad = CELL*0.3;
+  if(r.path && r.path.length && r.belt && r.belt!==1){
+    // speed lines behind a picker riding a belt, red marks when walking against one
+    var bx = -(r.fx||0), by = -(r.fy||0);
+    ctx.strokeStyle = r.belt>1 ? 'rgba(47,127,216,.55)' : 'rgba(192,57,43,.55)'; ctx.lineWidth = Math.max(1, CELL*0.05);
+    for(var sl=-1; sl<=1; sl+=2){ var ox = -by*sl*rad*0.5, oy = bx*sl*rad*0.5;
+      ctx.beginPath(); ctx.moveTo(cx+bx*rad*1.15+ox, cy+by*rad*1.15+oy); ctx.lineTo(cx+bx*rad*(r.belt>1?1.9:1.45)+ox, cy+by*rad*(r.belt>1?1.9:1.45)+oy); ctx.stroke(); }
+  }
   ctx.fillStyle='rgba(0,0,0,.12)'; ctx.beginPath(); ctx.ellipse(cx, cy+rad*0.8, rad*0.9, rad*0.35, 0, 0, 7); ctx.fill();
   var fx = r.fx||0, fy = r.fy||0;
   ctx.fillStyle='#2e3238'; ctx.fillRect(cx-rad*1.05, cy-rad*0.35, rad*0.28, rad*0.7); ctx.fillRect(cx+rad*0.77, cy-rad*0.35, rad*0.28, rad*0.7);
@@ -715,7 +763,7 @@ function renderSheet(){
     });
     sheet.appendChild(r1);
   } else if(c.type==='conveyor'){
-    sheet.appendChild(line('Moves items '+DIR_NAMES[c.dir]+'. '+(c.item?'Carrying one item.':'Empty.')+' Belts feed the next belt, a shipping dock, or a packing station.'));
+    sheet.appendChild(line('Moves items '+DIR_NAMES[c.dir]+'. '+(c.item?'Carrying one item.':'Empty.')+' Belts feed the next belt, a shipping dock, or a packing station. Pickers walking with this belt move faster, and walking against it move slower.'));
   } else if(isStation(c)){
     sheet.appendChild(line(PACKS[c.type].name+' takes '+PACKS[c.type].time+' seconds per item. Waiting '+c.queue.length+' of '+CFG.stationQueue+', working '+(c.busy?1:0)+', done '+c.out.length+' of '+CFG.stationOut+'.'));
     sheet.appendChild(line('Output side faces '+DIR_NAMES[c.dir]+'. A belt or shipping dock there takes finished items. Otherwise a picker carries them to shipping.'));
@@ -758,22 +806,42 @@ function placeTool(type, x, y){
   if(ex && ex.type===type){ if(type==='conveyor'){ ex.dir = placeDir; layoutChanged(); } return ex; }
   return place(type, x, y, opts);
 }
+// Two fingers pinch to zoom and drag to pan. With Select, dragging empty floor pans too.
+var touches = new Map(), pinch = null, pan = null;
+function pinchState(){ var a = Array.from(touches.values()); return {d:Math.hypot(a[0].x-a[1].x, a[0].y-a[1].y), x:(a[0].x+a[1].x)/2, y:(a[0].y+a[1].y)/2}; }
 canvas.addEventListener('pointerdown', function(e){
   canvas.setPointerCapture(e.pointerId);
-  var cell = cellFromClient(e.clientX, e.clientY); if(!cell.over) return;
+  touches.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if(touches.size===2){
+    if(paint && paint.placed && paint.placed.t > performance.now()-400) removeAt(paint.placed.x, paint.placed.y);
+    drag = null; ghost = null; paint = null; pan = null; pinch = pinchState(); return;
+  }
+  if(touches.size>2) return;
+  var cell = cellFromClient(e.clientX, e.clientY);
+  if(!cell.over){ if(tool==='select'){ pan = {x:e.clientX, y:e.clientY}; } return; }
   if(tool==='select'){
     var c = compAt(cell.x, cell.y);
     if(c){ drag = {comp:c, sx:e.clientX, sy:e.clientY, moving:false}; }
-    else { selected=null; closeSheet(); }
+    else { selected=null; closeSheet(); pan = {x:e.clientX, y:e.clientY}; }
   } else if(tool==='erase'){
     removeAt(cell.x, cell.y); paint = {erase:true};
   } else if(tool==='conveyor'){
     placeTool('conveyor', cell.x, cell.y); paint = {conveyor:true, x:cell.x, y:cell.y};
   } else {
+    var had = compAt(cell.x, cell.y);
     placeTool(tool, cell.x, cell.y);
+    if(!had) paint = {placed:{x:cell.x, y:cell.y, t:performance.now()}};
   }
 });
+canvas.addEventListener('wheel', function(e){ e.preventDefault(); zoomAt(e.deltaY<0 ? 1.15 : 1/1.15, e.clientX, e.clientY); }, {passive:false});
 canvas.addEventListener('pointermove', function(e){
+  if(touches.has(e.pointerId)) touches.set(e.pointerId, {x:e.clientX, y:e.clientY});
+  if(pinch && touches.size===2){
+    var p2 = pinchState();
+    if(pinch.d>0 && p2.d>0) zoomAt(p2.d/pinch.d, p2.x, p2.y);
+    panBy(p2.x-pinch.x, p2.y-pinch.y); pinch = p2; return;
+  }
+  if(pan){ panBy(e.clientX-pan.x, e.clientY-pan.y); pan = {x:e.clientX, y:e.clientY}; return; }
   var cell = cellFromClient(e.clientX, e.clientY);
   if(drag){
     if(!drag.moving && Math.hypot(e.clientX-drag.sx, e.clientY-drag.sy) > CELL*0.5) drag.moving = true;
@@ -794,6 +862,9 @@ canvas.addEventListener('pointermove', function(e){
   }
 });
 function endCanvasPointer(e){
+  touches.delete(e.pointerId);
+  if(pinch){ if(touches.size<2) pinch = null; drag = null; paint = null; pan = null; return; }
+  pan = null;
   if(drag){
     var cell = cellFromClient(e.clientX, e.clientY);
     if(drag.moving){ if(cell.over && !moveComp(drag.comp, cell.x, cell.y) && (cell.x!==drag.comp.x || cell.y!==drag.comp.y)) toast('That spot is taken'); }
@@ -803,7 +874,10 @@ function endCanvasPointer(e){
   paint = null;
 }
 canvas.addEventListener('pointerup', endCanvasPointer);
-canvas.addEventListener('pointercancel', function(){ drag=null; ghost=null; paint=null; });
+canvas.addEventListener('pointercancel', function(e){ touches.delete(e.pointerId); if(touches.size<2) pinch=null; pan=null; drag=null; ghost=null; paint=null; });
+document.getElementById('zoomIn').addEventListener('click', function(){ zoomAt(1.4); });
+document.getElementById('zoomOut').addEventListener('click', function(){ zoomAt(1/1.4); });
+document.getElementById('zoomFit').addEventListener('click', function(){ ZOOM = 1; PANX = 0; PANY = 0; resize(); });
 window.addEventListener('pointermove', function(e){
   if(!pdrag) return;
   if(!pdrag.active && Math.hypot(e.clientX-pdrag.sx, e.clientY-pdrag.sy) > 12) pdrag.active = true;
@@ -889,14 +963,36 @@ var RIVALS = [
   {name:'North Dock Nine', f:0.86},
   {name:'Night Shift Bay', f:0.97}
 ];
-function lv(name, time, target, every, skus, packs, docks, battery, layout, story){ return {name:name, time:time, target:target, every:every, skus:skus, packs:packs, docks:docks, battery:battery, layout:layout, story:story}; }
-function shelvesFor(n){ return function(place){ for(var i=0;i<n;i++) place('shelf', 3+i, 2, {sku:i}); place('dock', 1, 7); place('ship', 11, 11); }; }
+function lv(o){ return o; }
+// Stage two and later: lanes of shelves, pickers, stations and a belt to shipping, one lane per band of rows.
+function stageLayout(lanes, full){
+  return function(place, cols, rows){
+    var band = Math.floor(rows/lanes), packs = ['wrap','bag','label'], sku = 0;
+    for(var l=0; l<lanes; l++){
+      var y0 = l*band + Math.max(0, Math.floor((band-10)/2));
+      for(var x=3; x<=cols-4; x++){ place('shelf', x, y0+1, {sku:sku%6}); sku++; }
+      for(var x2=3; x2<=Math.min(cols-4, 3+Math.floor((cols-6)/2)); x2++){ place('shelf', x2, y0+3, {sku:sku%6}); sku++; }
+      place('dock', 1, y0+5);
+      var k = 0;
+      for(var sx=3; sx<=cols-3; sx+=3){ place(packs[k%3], sx, y0+7, {dir:1}); k++; }
+      if(full){ place('dock', 1, y0+6); for(var bx=3; bx<=cols-2; bx++) place('conveyor', bx, y0+8, {dir:0}); }
+      place('ship', cols-1, y0+8);
+    }
+  };
+}
 var LEVELS = [
-  lv('Label day', 150, 10, 8, [0,1], ['label'], 2, false, shelvesFor(2), 'First shift. The sellers only want shipping labels today. PIP has been waiting in the dark for someone to clock in.'),
-  lv('Bags too', 180, 16, 7, [0,1,2], ['label','bag'], 3, false, shelvesFor(3), 'A seller on the other side of the planet started selling things that rattle. Those go in bags.'),
-  lv('Full mix', 180, 20, 6, [0,1,2,3], ['label','bag','wrap'], 3, false, shelvesFor(4), 'The cellophane rolls arrived. Now every order wants something different.'),
-  lv('Low power', 180, 18, 6, [0,1,2,3,4], ['label','bag','wrap'], 4, true, shelvesFor(5), 'The grid is rationing Bay 12. Every cell a picker drives comes off the power bill, so plan short routes.'),
-  lv('Peak season', 240, 36, 4, [0,1,2,3,4,5], ['label','bag','wrap'], 5, true, shelvesFor(6), 'Every seller on the planet runs a sale on the same night. Fill the trucks and keep PIP charged.')
+  lv({name:'Learning floor', cols:12, rows:16, time:180, target:18, every:7, maxOpen:12, skus:[0,1,2,3,4,5], packs:['label','bag','wrap'], docks:3, battery:false,
+      layout:function(place){ BW.starterLayout(); },
+      story:'First stage. PIP shows you the floor: shelves up top, packing stations, one belt to the trucks. Watch how a picker rides the belt the right way.'}),
+  lv({name:'Second floor', cols:16, rows:24, time:240, target:110, every:1.8, maxOpen:40, skus:[0,1,2,3,4,5], packs:['label','bag','wrap'], docks:6, battery:false,
+      layout:stageLayout(2),
+      story:'The sellers liked the first floor, so Bay 12 doubled. Two lanes of shelves and stations arrived, but nobody has laid the belts yet. Run belts from the stations to the trucks.'}),
+  lv({name:'Low power floor', cols:24, rows:32, time:240, target:160, every:1.2, maxOpen:50, skus:[0,1,2,3,4,5], packs:['label','bag','wrap'], docks:9, battery:true,
+      layout:stageLayout(3),
+      story:'Double again, and the grid is rationing Bay 12. Every cell a picker drives costs power, so lay belts and let the pickers ride them.'}),
+  lv({name:'Peak season', cols:32, rows:48, time:300, target:270, every:0.9, maxOpen:60, skus:[0,1,2,3,4,5], packs:['label','bag','wrap'], docks:12, battery:true,
+      layout:stageLayout(4),
+      story:'Every seller on the planet runs a sale on the same night, and Bay 12 is twice as big as it has ever been. Lay the belts, fill the trucks and keep PIP charged.'})
 ];
 var RUN = null;
 
@@ -904,7 +1000,7 @@ var RUN = null;
 function load(k, d){ try{ var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }
 function save(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
 var bests = load('botwarehouse.best.v1', {});
-var camp = load('botwarehouse.campaign.v1', {unlocked:0, levelBest:[]});
+var camp = load('botwarehouse.campaign.v2', {unlocked:0, levelBest:[]});
 var tag = load('botwarehouse.tag', '');
 
 /* Score Hub client, loaded once; the game runs fine without it */
@@ -942,8 +1038,8 @@ function startRun(mode, level){
   var keepSpeed = S() ? S().speed : 1;
   if(mode==='campaign'){
     var L = LEVELS[level];
-    CFG.orderEvery = L.every; CFG.skuPool = L.skus; CFG.packMix = L.packs; CFG.battery = L.battery;
-    BW.reset(false, L.layout);
+    CFG.orderEvery = L.every; CFG.maxOpen = L.maxOpen; CFG.skuPool = L.skus; CFG.packMix = L.packs; CFG.battery = L.battery;
+    BW.reset(false, function(place){ L.layout(place, L.cols, L.rows); }, {cols:L.cols, rows:L.rows});
   } else {
     if(mode==='marathon' || mode==='battery'){ CFG.maxOpen = Infinity; CFG.battery = (mode==='battery'); }
     BW.reset(false);
@@ -969,7 +1065,7 @@ function endRun(){
       RUN.campaignTotal += sc;
       camp.levelBest[RUN.level] = Math.max(camp.levelBest[RUN.level]||0, sc);
       camp.unlocked = Math.max(camp.unlocked, Math.min(LEVELS.length-1, RUN.level+1));
-      save('botwarehouse.campaign.v1', camp);
+      save('botwarehouse.campaign.v2', camp);
     }
   }
   var key = RUN.mode==='campaign' ? 'campaign' : RUN.mode;
@@ -1011,7 +1107,7 @@ BW.on('componentPlaced', function(c){
   if(!RUN || RUN.mode!=='campaign' || c.type!=='dock') return;
   var max = LEVELS[RUN.level].docks;
   var n = Object.keys(S().comps).filter(function(k){ return S().comps[k].type==='dock'; }).length;
-  if(n>max){ BW.removeAt(c.x, c.y); BW.toast('This shift allows '+max+' pickers'); }
+  if(n>max){ BW.removeAt(c.x, c.y); BW.toast('This stage allows '+max+' pickers'); }
 });
 BW.on('tick', function(){
   if(!RUN || RUN.ended) return;
@@ -1031,7 +1127,7 @@ function renderBar(){
   var st = S(), parts = [];
   if(RUN.mode==='campaign'){
     var L = LEVELS[RUN.level];
-    modeNameEl.textContent = 'Shift '+(RUN.level+1);
+    modeNameEl.textContent = 'Stage '+(RUN.level+1);
     parts.push(fmtTime(L.time-st.time)+' left', st.shipped+' of '+L.target);
   } else modeNameEl.textContent = MODE_NAMES[RUN.mode];
   if(RUN.mode==='marathon' || RUN.mode==='battery') parts.push('Backlog '+st.orders.length+' of '+BACKLOG_LIMIT);
@@ -1082,10 +1178,10 @@ function showModes(){
 function showLevelIntro(){
   var L = LEVELS[RUN.level];
   panel.innerHTML = ''; panel.dataset.view = 'intro'; panel.style.display = 'block';
-  panel.appendChild(el('h3', 'Shift '+(RUN.level+1)+': '+L.name));
+  panel.appendChild(el('h3', 'Stage '+(RUN.level+1)+': '+L.name));
   panel.appendChild(el('div', L.story, 'storyline'));
   var packs = L.packs.map(function(p){ return BW.PACKS[p].short.toLowerCase(); }).join(', ');
-  panel.appendChild(el('div', 'Ship '+L.target+' orders in '+fmtTime(L.time)+'. Orders need '+packs+'. Up to '+L.docks+' pickers.'+(L.battery?' Pickers run on batteries, and power used costs points.':'')+' Build first. The clock starts when you tap Start.', 'muted'));
+  panel.appendChild(el('div', 'Floor '+L.cols+' by '+L.rows+'. Ship '+L.target+' orders in '+fmtTime(L.time)+'. Orders need '+packs+'. Up to '+L.docks+' pickers.'+(L.battery?' Pickers run on batteries, and power used costs points.':'')+' Build first. The clock starts when you tap Start.', 'muted'));
   if(RUN.campaignTotal) panel.appendChild(el('div', 'Campaign total so far '+RUN.campaignTotal+'.'));
   panel.appendChild(rowOf(button('Start', function(){ hidePanel(); S().paused = false; syncControls(); }, 'on'), button('Modes', showModes)));
 }
@@ -1093,7 +1189,7 @@ function showResult(){
   var res = RUN.result; if(!res) return;
   var L = RUN.mode==='campaign' ? LEVELS[RUN.level] : null;
   panel.innerHTML = ''; panel.dataset.view = 'result'; panel.style.display = 'block';
-  var title = L ? ('Shift '+(RUN.level+1)+(res.cleared?' cleared':' missed')) : (MODE_NAMES[RUN.mode]+' over');
+  var title = L ? ('Stage '+(RUN.level+1)+(res.cleared?' cleared':' missed')) : (MODE_NAMES[RUN.mode]+' over');
   panel.appendChild(el('h3', title));
   var story = L ? (res.cleared ? (RUN.level===LEVELS.length-1 ? 'Peak season is over. Bay 12 goes quiet, and PIP parks itself on the dock to charge.' : 'The trucks left full. PIP blinks twice, which means thanks.') : 'The trucks left light. PIP is already sweeping the floor for another try.')
     : 'The backlog buried the floor. PIP logged '+res.shipped+' orders before the warning lights went red.';
@@ -1111,8 +1207,8 @@ function showResult(){
     if(!RUN.submitted) panel.appendChild(rowOf(button(L && !res.cleared ? 'Post campaign total' : 'Post score', function(){ if(!tag){ BW.toast('Add a 3 letter tag first'); return; } submit(); showResult(); })));
   }
   var r = el('div', null, 'row');
-  if(L && res.cleared && RUN.level<LEVELS.length-1) r.appendChild(button('Next shift', function(){ startRun('campaign', RUN.level+1); }, 'on'));
-  r.appendChild(button(L ? 'Retry shift' : 'Play again', function(){ startRun(RUN.mode, RUN.level); }));
+  if(L && res.cleared && RUN.level<LEVELS.length-1) r.appendChild(button('Next stage', function(){ startRun('campaign', RUN.level+1); }, 'on'));
+  r.appendChild(button(L ? 'Retry stage' : 'Play again', function(){ startRun(RUN.mode, RUN.level); }));
   r.appendChild(button('Modes', showModes));
   panel.appendChild(r);
 }
