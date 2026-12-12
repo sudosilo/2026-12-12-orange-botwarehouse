@@ -1,5 +1,5 @@
 Bot Warehouse pipeline notes
-Pass one (Core Builder) and pass two (scores pass), Dec 12 2026.
+Pass one (Core Builder), pass two (scores pass) and pass three (design pass), Dec 12 2026.
 
 What this is
 A single index.html with inline CSS and JS, no build step. It is a robot dropship warehouse game. The player places parts on a 12 by 16 grid, taps a part to configure it, and robots fill orders: pick an item from a shelf, carry it to the right packing station, and the packed item goes out to a shipping dock on a conveyor or by robot. Pass two added modes, scoring, robot batteries, a campaign, rival warehouses and the Score Hub hook; see the scores pass section below.
@@ -67,6 +67,17 @@ New events from the scores module: runStarted(run), runEnded({run, result}), sco
 
 For the design pass (pass three)
 Sound cues to add on top of the earlier list: scored, runEnded (win or miss from result.cleared), batteryEmpty, batteryFull, level intro and Start. Visual polish targets: run bar, #panel (modes, intro, result), the battery bar in drawRobot, and the rivals table. Theme and vocabulary: mode names in MODE_NAMES, level names in LEVELS, rival names in RIVALS, and the panel texts in showModes, showLevelIntro and showResult; the story and protagonist can live in the level intros and result lines. Keep the light theme and do not add any automatic camera movement.
+
+Design pass (pass three)
+A third script block, after the scores module, holds sound, floating effects and the story card. It publishes BotWarehouse.design and BotWarehouse.showStory.
+
+Canon: the game is set in Bay 12, a lights out dropship warehouse that no person ever visits. Sellers on the other side of the planet send orders as numbers. The protagonist is PIP, an orange picker bot that has run Bay 12 alone since a software update; every picker the player adds is a copy of PIP. The player is the remote floor operator. Rival warehouses are other lights out bays (Depot Seven, Cratefield Hub, North Dock Nine, Night Shift Bay). Campaign levels are called shifts, each with a story line in LEVELS[i].story shown on the intro, and each result panel has a closing story line. The story card shows on first load (saved as botwarehouse.story) and from the Story button in the Modes panel.
+
+Vocabulary used on every screen: order, item, shelf, picker (never robot in player facing text), picker dock, belt (never conveyor in player facing text), wrap, bag and label stations, shipping dock, truck, shift, backlog, bay. Code names stay as they were (dock, conveyor, robots).
+
+Sound: all synthesized with Web Audio, nothing downloaded, started on the first tap. Cues in CUES: place, remove, order, pick, drop, wrap, bag, label, ship, late, empty, full, start, win, miss, each throttled to one per 80 ms. Sound on and off button in the run bar, saved as botwarehouse.mute.
+
+Visuals: pickers are orange with wheels, a face plate, eyes that look the way they drive (r.fx, r.fy set in step) and an antenna light (green working, gray idle, red stuck). Parts have a soft drop shadow. Shelves show a stock bar that turns red when low. Order chips carry a colored pack tag. Floating text shows points at the shipping dock, minus one at a shelf on each pick, the pack name at a station when it finishes, and battery out. Docks glow while their picker charges. Disabled buttons fade. The title carries the subtitle Bay 12, lights out. The core now emits afterDraw({ctx, cell, ox, oy, t}) at the end of every frame and exposes view(), roundRect and text for overlays. Light theme kept, no automatic camera movement.
 
 Known limits left on purpose
 Robots pass through each other. Robots never pick items off conveyors. Items that reach a dead end belt wait there forever. A late order still ships but scores only 25. Score Hub boards need registering before posts are accepted.

@@ -17,6 +17,16 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font-family
 button{font:inherit;font-size:13px;border:1px solid var(--line);background:#fff;border-radius:8px;padding:6px 9px;color:var(--ink);cursor:pointer}
 button.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 button.danger{color:var(--warn);border-color:#e8b7b0}
+button:disabled{opacity:.4;cursor:default}
+button:active:not(:disabled){transform:translateY(1px)}
+#title small{display:block;font-size:10px;font-weight:500;color:var(--muted);letter-spacing:.04em}
+.chip .pk{font-size:10px;padding:1px 5px;border-radius:8px;color:#333}
+#story{position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(244,241,234,.92);z-index:8;padding:14px}
+#story .card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:16px;max-width:420px;box-shadow:0 6px 24px rgba(0,0,0,.12);font-size:13px;line-height:1.45}
+#story h2{margin:0 0 2px;font-size:20px}
+#story .sub{color:var(--muted);font-size:12px;margin-bottom:8px}
+#story canvas{display:block;margin:4px auto 8px}
+.storyline{font-style:italic;color:#5a5348;margin:4px 0}
 #orders{display:flex;gap:6px;overflow-x:auto;padding:6px 8px;background:#faf8f3;border-bottom:1px solid var(--line);min-height:40px;align-items:center;scrollbar-width:none}
 #orders::-webkit-scrollbar{display:none}
 .chip{flex:0 0 auto;display:flex;align-items:center;gap:5px;font-size:11px;padding:3px 8px;border-radius:14px;background:#fff;border:1px solid var(--line);white-space:nowrap}
@@ -53,7 +63,7 @@ button.danger{color:var(--warn);border-color:#e8b7b0}
 <body>
 <div id="app">
   <div id="top">
-    <div id="title">Bot Warehouse</div>
+    <div id="title">Bot Warehouse<small>Bay 12, lights out</small></div>
     <span class="stat">Shipped <b id="shippedCount">0</b></span>
     <span class="stat">Open <b id="openCount">0</b></span>
     <button id="pauseBtn">Pause</button>
@@ -64,7 +74,7 @@ button.danger{color:var(--warn);border-color:#e8b7b0}
   <div id="orders"></div>
   <div id="stage">
     <canvas id="board"></canvas>
-    <div id="hint">Orders come in at the top. Drag parts from the tray onto the floor, or pick a part and tap cells. Drag along the floor to lay conveyor. Tap a placed part to set it up. Tap here to close.</div>
+    <div id="hint">Orders show along the top. Drag parts from the tray onto the floor, or pick a part and tap cells. Drag along the floor to lay belt. Tap a placed part to set it up. Tap here to close.</div>
     <div id="sheet"></div>
     <div id="panel"></div>
     <div id="toast"></div>
@@ -94,8 +104,8 @@ var PACKS = {
 };
 var TYPES = {
   shelf:    {name:'Shelf',         walk:false},
-  dock:     {name:'Robot dock',    walk:true},
-  conveyor: {name:'Conveyor',      walk:true},
+  dock:     {name:'Picker dock',   walk:true},
+  conveyor: {name:'Belt',          walk:true},
   wrap:     {name:'Wrap station',  walk:false, station:true},
   bag:      {name:'Bag station',   walk:false, station:true},
   label:    {name:'Label station', walk:false, station:true},
@@ -324,6 +334,7 @@ function step(r, dt){
   while(d>0 && r.path.length){
     var tx = r.path[0][0], ty = r.path[0][1];
     var dx = tx-r.x, dy = ty-r.y, dist = Math.hypot(dx,dy);
+    if(dist>0){ r.fx = dx/dist; r.fy = dy/dist; }
     if(dist<=d){ r.x=tx; r.y=ty; r.path.shift(); d-=dist; moved+=dist; }
     else { r.x += dx/dist*d; r.y += dy/dist*d; moved+=d; d=0; }
   }
@@ -454,12 +465,12 @@ function genOrder(){
   S.orders.push(o); emit('orderCreated', o); return o;
 }
 function orderReason(o){
-  if(o.status!=='queued') return {txt:{picking:'picking',carrying:'on robot',packing:'packing',packed:'packed',moving:'on belt'}[o.status]||o.status, bad:false};
+  if(o.status!=='queued') return {txt:{picking:'picking',carrying:'on picker',packing:'packing',packed:'packed',moving:'on belt'}[o.status]||o.status, bad:false};
   if(!compsOf(function(c){ return c.type===o.pack; }).length) return {txt:'needs '+PACKS[o.pack].short.toLowerCase()+' station', bad:true};
   var sh = compsOf(function(c){ return c.type==='shelf' && c.sku===o.sku; });
   if(!sh.length) return {txt:'needs shelf', bad:true};
   if(!sh.some(function(c){ return c.stock-c.reserved>0; })) return {txt:'out of stock', bad:true};
-  if(!S.robots.length) return {txt:'needs robot', bad:true};
+  if(!S.robots.length) return {txt:'needs picker', bad:true};
   return {txt:'waiting', bad:false};
 }
 
@@ -551,11 +562,16 @@ function drawItem(ctx, it, cx, cy, size){
 }
 function drawComp(ctx, c, px, py, s, t){
   var m = Math.max(1, s*0.06), cx = px+s/2, cy = py+s/2;
+  if(c.type!=='conveyor'){ rr(ctx, px+m+1, py+m+2, s-2*m, s-2*m, s*0.14); ctx.fillStyle='rgba(60,45,20,.10)'; ctx.fill(); }
   switch(c.type){
     case 'shelf':
       rr(ctx, px+m, py+m, s-2*m, s-2*m, s*0.12); ctx.fillStyle='#e2d3b3'; ctx.fill(); ctx.strokeStyle='#bba67c'; ctx.lineWidth=1; ctx.stroke();
       ctx.fillStyle = SKUS[c.sku].color; ctx.fillRect(px+m, py+m, s-2*m, s*0.2);
-      if(c.stock!=null) text(ctx, String(c.stock), cx, cy+s*0.1, s*0.38, '#5a4a2c', 700);
+      if(c.stock!=null){
+        text(ctx, String(c.stock), cx, cy+s*0.04, s*0.32, '#5a4a2c', 700);
+        ctx.fillStyle='rgba(90,74,44,.18)'; ctx.fillRect(px+s*0.18, py+s*0.74, s*0.64, s*0.08);
+        ctx.fillStyle = c.stock>CFG.shelfMax*0.3 ? '#8a7448' : '#c0392b'; ctx.fillRect(px+s*0.18, py+s*0.74, s*0.64*c.stock/CFG.shelfMax, s*0.08);
+      }
       break;
     case 'dock':
       rr(ctx, px+m, py+m, s-2*m, s-2*m, s*0.12); ctx.fillStyle='#dbeaf8'; ctx.fill(); ctx.strokeStyle='#9fc1e3'; ctx.lineWidth=1; ctx.stroke();
@@ -591,9 +607,14 @@ function drawComp(ctx, c, px, py, s, t){
 function drawRobot(ctx, r, t){
   var cx = OX+(r.x+0.5)*CELL, cy = OY+(r.y+0.5)*CELL, rad = CELL*0.3;
   ctx.fillStyle='rgba(0,0,0,.12)'; ctx.beginPath(); ctx.ellipse(cx, cy+rad*0.8, rad*0.9, rad*0.35, 0, 0, 7); ctx.fill();
-  ctx.fillStyle='#4a4f57'; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, 7); ctx.fill();
-  ctx.strokeStyle = r.stuck ? '#c0392b' : (r.task ? '#ffb400' : '#9aa3ad'); ctx.lineWidth=Math.max(1.5,CELL*0.07); ctx.stroke();
-  ctx.fillStyle='#fff'; ctx.beginPath(); ctx.arc(cx-rad*0.35, cy-rad*0.2, rad*0.14, 0, 7); ctx.arc(cx+rad*0.35, cy-rad*0.2, rad*0.14, 0, 7); ctx.fill();
+  var fx = r.fx||0, fy = r.fy||0;
+  ctx.fillStyle='#2e3238'; ctx.fillRect(cx-rad*1.05, cy-rad*0.35, rad*0.28, rad*0.7); ctx.fillRect(cx+rad*0.77, cy-rad*0.35, rad*0.28, rad*0.7);
+  ctx.fillStyle='#ff8c42'; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, 7); ctx.fill();
+  ctx.strokeStyle='#d96a22'; ctx.lineWidth=Math.max(1,CELL*0.04); ctx.stroke();
+  ctx.fillStyle='#fff7ec'; rr(ctx, cx-rad*0.62, cy-rad*0.5, rad*1.24, rad*0.62, rad*0.25); ctx.fill();
+  ctx.fillStyle='#2b2b2b'; ctx.beginPath(); ctx.arc(cx-rad*0.3+fx*rad*0.12, cy-rad*0.2+fy*rad*0.1, rad*0.12, 0, 7); ctx.arc(cx+rad*0.3+fx*rad*0.12, cy-rad*0.2+fy*rad*0.1, rad*0.12, 0, 7); ctx.fill();
+  ctx.strokeStyle='#2e3238'; ctx.lineWidth=1; ctx.beginPath(); ctx.moveTo(cx, cy-rad); ctx.lineTo(cx, cy-rad*1.35); ctx.stroke();
+  ctx.fillStyle = r.stuck ? '#c0392b' : (r.task ? '#3bb273' : '#9aa3ad'); ctx.beginPath(); ctx.arc(cx, cy-rad*1.4, Math.max(1.5,rad*0.16), 0, 7); ctx.fill();
   if(r.carry && S.items[r.carry]) drawItem(ctx, S.items[r.carry], cx, cy-rad*0.9, CELL*0.3);
   if(r.stuck) text(ctx, '!', cx+rad, cy-rad, CELL*0.4, '#c0392b', 800);
   if(CFG.battery){
@@ -624,12 +645,13 @@ function draw(t){
     g.globalAlpha = 0.55; drawComp(g, ghost.comp, OX+ghost.x*CELL, OY+ghost.y*CELL, CELL, t); g.globalAlpha = 1;
     g.strokeStyle = S.grid[ghost.y*COLS+ghost.x] && !ghost.replace ? '#c0392b' : '#2f7fd8'; g.lineWidth=2; g.strokeRect(OX+ghost.x*CELL+1, OY+ghost.y*CELL+1, CELL-2, CELL-2);
   }
+  emit('afterDraw', {ctx:g, cell:CELL, ox:OX, oy:OY, t:t});
 }
 
 /* ---------- UI: toolbar, palette, sheet ---------- */
 var tool = 'select', placeDir = 0, selected = null, ghost = null, drag = null, paint = null;
 var TOOLS = [
-  {id:'select', label:'Select'}, {id:'shelf', label:'Shelf'}, {id:'dock', label:'Robot'}, {id:'conveyor', label:'Belt'}, {id:'ship', label:'Ship'},
+  {id:'select', label:'Select'}, {id:'shelf', label:'Shelf'}, {id:'dock', label:'Picker'}, {id:'conveyor', label:'Belt'}, {id:'ship', label:'Ship'},
   {id:'wrap', label:'Wrap'}, {id:'bag', label:'Bag'}, {id:'label', label:'Label'}, {id:'rotate', label:'Turn'}, {id:'erase', label:'Erase'}
 ];
 var paletteEl = document.getElementById('palette');
@@ -684,7 +706,7 @@ function renderSheet(){
   sheet.innerHTML = '';
   var h = document.createElement('h3'); h.textContent = TYPES[c.type].name; sheet.appendChild(h);
   if(c.type==='shelf'){
-    sheet.appendChild(line('Holds '+SKUS[c.sku].name+'. Stock '+c.stock+' of '+CFG.shelfMax+', '+c.reserved+' promised to robots. Refills one every '+CFG.restockEvery+' seconds.'));
+    sheet.appendChild(line('Holds '+SKUS[c.sku].name+'. Stock '+c.stock+' of '+CFG.shelfMax+', '+c.reserved+' promised to pickers. Refills one every '+CFG.restockEvery+' seconds.'));
     var r1 = row();
     SKUS.forEach(function(sk,i){
       var b = btn('', function(){ setShelfSku(c,i); }); b.className = 'skubtn'+(c.sku===i?' on':'');
@@ -693,16 +715,17 @@ function renderSheet(){
     });
     sheet.appendChild(r1);
   } else if(c.type==='conveyor'){
-    sheet.appendChild(line('Moves items '+DIR_NAMES[c.dir]+'. '+(c.item?'Carrying one item.':'Empty.')));
+    sheet.appendChild(line('Moves items '+DIR_NAMES[c.dir]+'. '+(c.item?'Carrying one item.':'Empty.')+' Belts feed the next belt, a shipping dock, or a packing station.'));
   } else if(isStation(c)){
     sheet.appendChild(line(PACKS[c.type].name+' takes '+PACKS[c.type].time+' seconds per item. Waiting '+c.queue.length+' of '+CFG.stationQueue+', working '+(c.busy?1:0)+', done '+c.out.length+' of '+CFG.stationOut+'.'));
-    sheet.appendChild(line('Output side faces '+DIR_NAMES[c.dir]+'. A belt or shipping dock there takes finished items. Otherwise a robot carries them to shipping.'));
+    sheet.appendChild(line('Output side faces '+DIR_NAMES[c.dir]+'. A belt or shipping dock there takes finished items. Otherwise a picker carries them to shipping.'));
   } else if(c.type==='dock'){
     var rb = S.robots.filter(function(r){ return r.dockId===c.id; })[0];
-    var st = !rb ? 'No robot.' : rb.stuck ? 'Robot is stuck. It has no route.' : !rb.task ? 'Robot is idle.' : rb.task.kind==='pick' ? 'Robot is filling an order.' : rb.task.kind==='deliver' ? 'Robot is carrying to shipping.' : 'Robot is heading home.';
-    sheet.appendChild(line('Each dock runs one robot. '+st));
+    var st = !rb ? 'No picker.' : rb.stuck ? 'Its picker is stuck with no route.' : !rb.task ? 'Its picker is idle.' : rb.task.kind==='pick' ? 'Its picker is filling an order.' : rb.task.kind==='deliver' ? 'Its picker is carrying to shipping.' : 'Its picker is heading home.';
+    if(rb && CFG.battery) st += ' Battery '+Math.round(rb.battery)+' percent.';
+    sheet.appendChild(line('Each dock runs one picker, a copy of PIP. '+st));
   } else if(c.type==='ship'){
-    sheet.appendChild(line('Packed items that reach this dock are shipped. Total shipped '+S.shipped+'.'));
+    sheet.appendChild(line('Packed items that reach this dock leave on the next truck. Total shipped '+S.shipped+'.'));
   }
   var r2 = row();
   if(c.type==='conveyor' || isStation(c)) r2.appendChild(btn('Turn', function(){ c.dir=(c.dir+1)%4; layoutChanged(); emit('componentConfigured', c); renderSheet(); }));
@@ -822,7 +845,8 @@ function renderHud(){
     var rs = orderReason(o);
     var ch = document.createElement('span'); ch.className = 'chip'+(rs.bad?' bad':'');
     var d = document.createElement('span'); d.className='dot'; d.style.background = SKUS[o.sku].color; ch.appendChild(d);
-    ch.appendChild(document.createTextNode(SKUS[o.sku].name+' '+PACKS[o.pack].short.toLowerCase()+', '+rs.txt));
+    var pk = document.createElement('span'); pk.className='pk'; pk.style.background = PACKS[o.pack].color+'55'; pk.textContent = PACKS[o.pack].short.toLowerCase();
+    ch.appendChild(document.createTextNode(SKUS[o.sku].name)); ch.appendChild(pk); ch.appendChild(document.createTextNode(rs.txt));
     ordersEl.appendChild(ch);
   });
   if(sheet.style.display==='block') renderSheet();
@@ -843,6 +867,7 @@ window.BotWarehouse = {
   on:on, emit:emit, place:place, removeAt:removeAt, moveComp:moveComp, genOrder:genOrder, shipItem:shipItem,
   reset:resetGame, toast:toast, hudExtra:document.getElementById('hudExtra'), starterLayout:starterLayout,
   setResetHandler:function(fn){ resetHandler = fn; },
+  view:function(){ return {cell:CELL, ox:OX, oy:OY}; }, roundRect:rr, text:text,
   draw:{comp:drawComp, item:drawItem, robot:drawRobot}
 };
 })();
@@ -864,14 +889,14 @@ var RIVALS = [
   {name:'North Dock Nine', f:0.86},
   {name:'Night Shift Bay', f:0.97}
 ];
-function lv(name, time, target, every, skus, packs, docks, battery, layout){ return {name:name, time:time, target:target, every:every, skus:skus, packs:packs, docks:docks, battery:battery, layout:layout}; }
+function lv(name, time, target, every, skus, packs, docks, battery, layout, story){ return {name:name, time:time, target:target, every:every, skus:skus, packs:packs, docks:docks, battery:battery, layout:layout, story:story}; }
 function shelvesFor(n){ return function(place){ for(var i=0;i<n;i++) place('shelf', 3+i, 2, {sku:i}); place('dock', 1, 7); place('ship', 11, 11); }; }
 var LEVELS = [
-  lv('Label day', 150, 10, 8, [0,1], ['label'], 2, false, shelvesFor(2)),
-  lv('Bags too', 180, 16, 7, [0,1,2], ['label','bag'], 3, false, shelvesFor(3)),
-  lv('Full mix', 180, 20, 6, [0,1,2,3], ['label','bag','wrap'], 3, false, shelvesFor(4)),
-  lv('Low power', 180, 18, 6, [0,1,2,3,4], ['label','bag','wrap'], 4, true, shelvesFor(5)),
-  lv('Peak season', 240, 36, 4, [0,1,2,3,4,5], ['label','bag','wrap'], 5, true, shelvesFor(6))
+  lv('Label day', 150, 10, 8, [0,1], ['label'], 2, false, shelvesFor(2), 'First shift. The sellers only want shipping labels today. PIP has been waiting in the dark for someone to clock in.'),
+  lv('Bags too', 180, 16, 7, [0,1,2], ['label','bag'], 3, false, shelvesFor(3), 'A seller on the other side of the planet started selling things that rattle. Those go in bags.'),
+  lv('Full mix', 180, 20, 6, [0,1,2,3], ['label','bag','wrap'], 3, false, shelvesFor(4), 'The cellophane rolls arrived. Now every order wants something different.'),
+  lv('Low power', 180, 18, 6, [0,1,2,3,4], ['label','bag','wrap'], 4, true, shelvesFor(5), 'The grid is rationing Bay 12. Every cell a picker drives comes off the power bill, so plan short routes.'),
+  lv('Peak season', 240, 36, 4, [0,1,2,3,4,5], ['label','bag','wrap'], 5, true, shelvesFor(6), 'Every seller on the planet runs a sale on the same night. Fill the trucks and keep PIP charged.')
 ];
 var RUN = null;
 
@@ -904,7 +929,7 @@ function rivalShipped(i){
 }
 function standings(){
   var rows = RIVALS.map(function(r,i){ return {name:r.name, shipped:rivalShipped(i), me:false}; });
-  rows.push({name:'Your warehouse', shipped:S().shipped, me:true});
+  rows.push({name:'Bay 12 (you)', shipped:S().shipped, me:true});
   rows.sort(function(a,b){ return b.shipped-a.shipped || (a.me?-1:b.me?1:0); });
   return rows;
 }
@@ -986,7 +1011,7 @@ BW.on('componentPlaced', function(c){
   if(!RUN || RUN.mode!=='campaign' || c.type!=='dock') return;
   var max = LEVELS[RUN.level].docks;
   var n = Object.keys(S().comps).filter(function(k){ return S().comps[k].type==='dock'; }).length;
-  if(n>max){ BW.removeAt(c.x, c.y); BW.toast('This level allows '+max+' robots'); }
+  if(n>max){ BW.removeAt(c.x, c.y); BW.toast('This shift allows '+max+' pickers'); }
 });
 BW.on('tick', function(){
   if(!RUN || RUN.ended) return;
@@ -1006,7 +1031,7 @@ function renderBar(){
   var st = S(), parts = [];
   if(RUN.mode==='campaign'){
     var L = LEVELS[RUN.level];
-    modeNameEl.textContent = 'Level '+(RUN.level+1);
+    modeNameEl.textContent = 'Shift '+(RUN.level+1);
     parts.push(fmtTime(L.time-st.time)+' left', st.shipped+' of '+L.target);
   } else modeNameEl.textContent = MODE_NAMES[RUN.mode];
   if(RUN.mode==='marathon' || RUN.mode==='battery') parts.push('Backlog '+st.orders.length+' of '+BACKLOG_LIMIT);
@@ -1036,7 +1061,7 @@ function standingsTable(){
 function showModes(){
   panel.innerHTML = ''; panel.dataset.view = 'modes'; panel.style.display = 'block';
   panel.appendChild(el('h3', 'Modes'));
-  panel.appendChild(el('div', 'Free build has no clock. Marathon keeps sending orders faster until the backlog hits '+BACKLOG_LIMIT+'. Battery marathon adds robot batteries and power used costs points.', 'muted'));
+  panel.appendChild(el('div', 'Free build has no clock. Marathon keeps sending orders faster until '+BACKLOG_LIMIT+' are waiting. Battery marathon adds picker batteries, and power used costs points.', 'muted'));
   panel.appendChild(rowOf(
     button('Free build', function(){ startRun('free'); }),
     button('Marathon'+(bests.marathon?' (best '+bests.marathon+')':''), function(){ startRun('marathon'); }),
@@ -1050,16 +1075,17 @@ function showModes(){
     cr.appendChild(b);
   });
   panel.appendChild(cr);
-  if(RUN && RUN.mode!=='free'){ panel.appendChild(el('h4', 'Rival warehouses')); panel.appendChild(standingsTable()); }
+  if(RUN && RUN.mode!=='free'){ panel.appendChild(el('h4', 'Other lights out bays')); panel.appendChild(standingsTable()); }
   panel.appendChild(tagRow());
-  panel.appendChild(rowOf(button('Close', hidePanel)));
+  panel.appendChild(rowOf(button('Story', function(){ hidePanel(); if(BW.showStory) BW.showStory(); }), button('Close', hidePanel)));
 }
 function showLevelIntro(){
   var L = LEVELS[RUN.level];
   panel.innerHTML = ''; panel.dataset.view = 'intro'; panel.style.display = 'block';
-  panel.appendChild(el('h3', 'Level '+(RUN.level+1)+': '+L.name));
+  panel.appendChild(el('h3', 'Shift '+(RUN.level+1)+': '+L.name));
+  panel.appendChild(el('div', L.story, 'storyline'));
   var packs = L.packs.map(function(p){ return BW.PACKS[p].short.toLowerCase(); }).join(', ');
-  panel.appendChild(el('div', 'Ship '+L.target+' orders in '+fmtTime(L.time)+'. Orders need '+packs+'. Up to '+L.docks+' robots.'+(L.battery?' Robots run on batteries and power used costs points.':'')+' Build first, the clock starts when you tap Start.', 'muted'));
+  panel.appendChild(el('div', 'Ship '+L.target+' orders in '+fmtTime(L.time)+'. Orders need '+packs+'. Up to '+L.docks+' pickers.'+(L.battery?' Pickers run on batteries, and power used costs points.':'')+' Build first. The clock starts when you tap Start.', 'muted'));
   if(RUN.campaignTotal) panel.appendChild(el('div', 'Campaign total so far '+RUN.campaignTotal+'.'));
   panel.appendChild(rowOf(button('Start', function(){ hidePanel(); S().paused = false; syncControls(); }, 'on'), button('Modes', showModes)));
 }
@@ -1067,14 +1093,17 @@ function showResult(){
   var res = RUN.result; if(!res) return;
   var L = RUN.mode==='campaign' ? LEVELS[RUN.level] : null;
   panel.innerHTML = ''; panel.dataset.view = 'result'; panel.style.display = 'block';
-  var title = L ? ('Level '+(RUN.level+1)+(res.cleared?' cleared':' missed')) : (MODE_NAMES[RUN.mode]+' over');
+  var title = L ? ('Shift '+(RUN.level+1)+(res.cleared?' cleared':' missed')) : (MODE_NAMES[RUN.mode]+' over');
   panel.appendChild(el('h3', title));
+  var story = L ? (res.cleared ? (RUN.level===LEVELS.length-1 ? 'Peak season is over. Bay 12 goes quiet, and PIP parks itself on the dock to charge.' : 'The trucks left full. PIP blinks twice, which means thanks.') : 'The trucks left light. PIP is already sweeping the floor for another try.')
+    : 'The backlog buried the floor. PIP logged '+res.shipped+' orders before the warning lights went red.';
+  panel.appendChild(el('div', story, 'storyline'));
   var lines = ['Score '+res.score+'. Shipped '+res.shipped+(L?' of '+L.target:'')+', '+RUN.onTime+' on time, '+RUN.late+' late.'];
   if(CFG.battery) lines.push('Power used '+res.power+', costing '+powerPenalty()+' points.');
   if(L) lines.push('Campaign total '+RUN.campaignTotal+'.');
   if(res.newBest) lines.push('New best.'); else if(res.best) lines.push('Best '+res.best+'.');
   lines.forEach(function(t){ panel.appendChild(el('div', t)); });
-  panel.appendChild(el('h4', 'Rival warehouses')); panel.appendChild(standingsTable());
+  panel.appendChild(el('h4', 'Other lights out bays')); panel.appendChild(standingsTable());
   var board = BOARDS[RUN.mode], canPost = board && (!L || (res.cleared && RUN.level===LEVELS.length-1) || !res.cleared);
   if(canPost){
     panel.appendChild(tagRow());
@@ -1082,8 +1111,8 @@ function showResult(){
     if(!RUN.submitted) panel.appendChild(rowOf(button(L && !res.cleared ? 'Post campaign total' : 'Post score', function(){ if(!tag){ BW.toast('Add a 3 letter tag first'); return; } submit(); showResult(); })));
   }
   var r = el('div', null, 'row');
-  if(L && res.cleared && RUN.level<LEVELS.length-1) r.appendChild(button('Next level', function(){ startRun('campaign', RUN.level+1); }, 'on'));
-  r.appendChild(button(L ? 'Retry level' : 'Play again', function(){ startRun(RUN.mode, RUN.level); }));
+  if(L && res.cleared && RUN.level<LEVELS.length-1) r.appendChild(button('Next shift', function(){ startRun('campaign', RUN.level+1); }, 'on'));
+  r.appendChild(button(L ? 'Retry shift' : 'Play again', function(){ startRun(RUN.mode, RUN.level); }));
   r.appendChild(button('Modes', showModes));
   panel.appendChild(r);
 }
@@ -1091,6 +1120,136 @@ document.getElementById('modeBtn').addEventListener('click', function(){ if(pane
 
 startRun('free');
 BW.scores = {startRun:startRun, endRun:endRun, submit:submit, get run(){ return RUN; }, LEVELS:LEVELS, RIVALS:RIVALS, BOARDS:BOARDS, standings:standings, finalScore:finalScore, showModes:showModes};
+})();
+</script>
+<script>
+/* ---------- design pass: sound, effects, story ---------- */
+(function(){
+'use strict';
+var BW = window.BotWarehouse, CFG = BW.CFG;
+function load(k, d){ try{ var v = localStorage.getItem(k); return v ? JSON.parse(v) : d; }catch(e){ return d; } }
+function save(k, v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){} }
+
+/* sound: every cue is synthesized, nothing is downloaded */
+var AC = null, master = null, muted = load('botwarehouse.mute', false), lastCue = {};
+function wake(){
+  if(!AC){ try{ AC = new (window.AudioContext||window.webkitAudioContext)(); master = AC.createGain(); master.gain.value = 0.6; master.connect(AC.destination); }catch(e){ AC = null; } }
+  if(AC && AC.state==='suspended') AC.resume();
+}
+window.addEventListener('pointerdown', wake);
+function tone(freq, dur, type, vol, when, slideTo){
+  if(!AC || muted) return;
+  var t = AC.currentTime + (when||0), o = AC.createOscillator(), g = AC.createGain();
+  o.type = type||'sine'; o.frequency.setValueAtTime(freq, t);
+  if(slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t+dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol||0.08, t+0.01); g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+  o.connect(g); g.connect(master); o.start(t); o.stop(t+dur+0.03);
+}
+function hiss(dur, vol, freq){
+  if(!AC || muted) return;
+  var n = Math.floor(AC.sampleRate*dur), b = AC.createBuffer(1, n, AC.sampleRate), d = b.getChannelData(0);
+  for(var i=0;i<n;i++) d[i] = (Math.random()*2-1)*(1-i/n);
+  var src = AC.createBufferSource(), f = AC.createBiquadFilter(), g = AC.createGain();
+  src.buffer = b; f.type = 'bandpass'; f.frequency.value = freq||3000; f.Q.value = 0.8; g.gain.value = vol||0.06;
+  src.connect(f); f.connect(g); g.connect(master); src.start();
+}
+var CUES = {
+  place:   function(){ tone(520, 0.06, 'square', 0.04); },
+  remove:  function(){ tone(180, 0.12, 'triangle', 0.08, 0, 90); },
+  order:   function(){ tone(1320, 0.04, 'sine', 0.025); },
+  pick:    function(){ tone(660, 0.05, 'triangle', 0.05); tone(880, 0.05, 'triangle', 0.04, 0.05); },
+  drop:    function(){ tone(440, 0.07, 'triangle', 0.05); },
+  wrap:    function(){ hiss(0.22, 0.05, 4200); },
+  bag:     function(){ tone(140, 0.1, 'sine', 0.1, 0, 80); hiss(0.08, 0.03, 900); },
+  label:   function(){ tone(1600, 0.05, 'square', 0.03); },
+  ship:    function(){ tone(784, 0.09, 'sine', 0.07); tone(1046, 0.14, 'sine', 0.07, 0.08); },
+  late:    function(){ tone(330, 0.16, 'sine', 0.05, 0, 260); },
+  empty:   function(){ tone(600, 0.3, 'sawtooth', 0.03, 0, 120); },
+  full:    function(){ tone(500, 0.12, 'sine', 0.04, 0, 1000); },
+  start:   function(){ tone(392, 0.1, 'triangle', 0.06); tone(523, 0.1, 'triangle', 0.06, 0.1); tone(659, 0.18, 'triangle', 0.06, 0.2); },
+  win:     function(){ [523,659,784,1046].forEach(function(f,i){ tone(f, 0.2, 'triangle', 0.07, i*0.11); }); },
+  miss:    function(){ [392,330,262].forEach(function(f,i){ tone(f, 0.25, 'triangle', 0.06, i*0.16); }); }
+};
+function cue(name){
+  if(muted || !AC) return;
+  var now = performance.now(); if(lastCue[name] && now-lastCue[name]<80) return; lastCue[name] = now;
+  CUES[name]();
+}
+BW.on('componentPlaced', function(){ cue('place'); });
+BW.on('componentRemoved', function(){ cue('remove'); });
+BW.on('orderCreated', function(){ cue('order'); });
+BW.on('itemPicked', function(e){ cue('pick'); fxAt(e.shelf.x, e.shelf.y, '-1', '#8a7448'); });
+BW.on('itemDropped', function(){ cue('drop'); });
+BW.on('stationDone', function(e){ cue(e.station.type); fxAt(e.station.x, e.station.y, BW.PACKS[e.station.type].short.toLowerCase(), '#555'); });
+BW.on('scored', function(e){ cue(e.points>25 ? 'ship' : 'late'); var sh = firstShip(); if(sh) fxAt(sh.x, sh.y, '+'+e.points, e.points>25 ? '#2e7d32' : '#c0392b'); });
+BW.on('batteryEmpty', function(r){ cue('empty'); fxAt(r.x, r.y, 'battery out', '#c0392b'); });
+BW.on('batteryFull', function(){ cue('full'); });
+BW.on('runEnded', function(e){ var r = e.result; cue((e.run.mode==='campaign' ? r.cleared : r.newBest) ? 'win' : 'miss'); });
+BW.on('runStarted', function(run){ if(run.mode!=='free' && run.mode!=='campaign') cue('start'); });
+document.getElementById('pauseBtn').addEventListener('click', function(){ if(BW.state.time<0.5 && !BW.state.paused) cue('start'); });
+
+/* sound button in the run bar */
+var sb = document.createElement('button'); sb.id = 'soundBtn';
+function syncSound(){ sb.textContent = muted ? 'Sound off' : 'Sound on'; sb.classList.toggle('on', !muted); }
+sb.addEventListener('click', function(){ wake(); muted = !muted; save('botwarehouse.mute', muted); syncSound(); if(!muted) cue('place'); });
+document.getElementById('runbar').insertBefore(sb, document.getElementById('modeBtn'));
+syncSound();
+
+/* floating effects drawn over the floor */
+var FX = [];
+function firstShip(){ var c = BW.state.comps; for(var k in c) if(c[k].type==='ship') return c[k]; return null; }
+function fxAt(x, y, txt, color){ FX.push({x:x, y:y, txt:txt, color:color, t0:performance.now()}); if(FX.length>40) FX.shift(); }
+BW.on('afterDraw', function(v){
+  var ctx = v.ctx, now = performance.now(), S = BW.state;
+  // charging glow on docks whose picker is parked and charging
+  if(CFG.battery){
+    S.robots.forEach(function(r){
+      var dk = S.comps[r.dockId];
+      if(dk && !r.task && r.x===dk.x && r.y===dk.y && r.battery<CFG.batteryMax){
+        var a = 0.25 + 0.2*Math.sin(now/200);
+        ctx.strokeStyle = 'rgba(47,127,216,'+a+')'; ctx.lineWidth = 3;
+        BW.roundRect(ctx, v.ox+dk.x*v.cell+2, v.oy+dk.y*v.cell+2, v.cell-4, v.cell-4, v.cell*0.16); ctx.stroke();
+      }
+    });
+  }
+  FX = FX.filter(function(f){ return now-f.t0 < 900; });
+  FX.forEach(function(f){
+    var k = (now-f.t0)/900;
+    ctx.globalAlpha = 1-k;
+    BW.text(ctx, f.txt, v.ox+(f.x+0.5)*v.cell, v.oy+(f.y+0.2-k*0.8)*v.cell, v.cell*0.3, f.color, 800);
+    ctx.globalAlpha = 1;
+  });
+});
+
+/* story card: the canon of Bay 12 */
+var stage = document.getElementById('stage');
+var story = document.createElement('div'); story.id = 'story';
+story.innerHTML = '<div class="card"><h2>Bay 12</h2><div class="sub">A lights out warehouse. Nobody comes here.</div>'
+  + '<canvas id="pipArt" width="96" height="96"></canvas>'
+  + '<p>The people who sell these products have never seen this building. Orders reach it as numbers from sellers on the other side of the planet, and Bay 12 fills them in the dark. No people work here.</p>'
+  + '<p>This is PIP, the picker bot who has kept Bay 12 running alone since the last software update. Every picker you add is a copy of PIP. You are the remote floor operator, the only one who can move the shelves.</p>'
+  + '<p>Pickers pull items from shelves and carry them to a wrap, bag or label station. Packed items ride the belt to the shipping dock. Keep the trucks full and the backlog empty.</p>'
+  + '<div class="row" style="display:flex;gap:6px;margin-top:8px"><button id="clockIn" class="on">Clock in</button></div></div>';
+stage.appendChild(story);
+function showStory(){ story.style.display = 'flex'; try{ drawPipAt(); }catch(e){} }
+function drawPipAt(){
+  // drawRobot uses the floor's view, so draw PIP by hand at card size
+  var cv = document.getElementById('pipArt'), d = window.devicePixelRatio||1; cv.style.width='96px'; cv.style.height='96px';
+  cv.width = 96*d; cv.height = 96*d; var ctx = cv.getContext('2d'); ctx.setTransform(d,0,0,d,0,0);
+  var cx = 48, cy = 54, rad = 28;
+  ctx.fillStyle='rgba(0,0,0,.12)'; ctx.beginPath(); ctx.ellipse(cx, cy+rad*0.85, rad*0.9, rad*0.3, 0, 0, 7); ctx.fill();
+  ctx.fillStyle='#2e3238'; ctx.fillRect(cx-rad*1.05, cy-rad*0.35, rad*0.28, rad*0.7); ctx.fillRect(cx+rad*0.77, cy-rad*0.35, rad*0.28, rad*0.7);
+  ctx.fillStyle='#ff8c42'; ctx.beginPath(); ctx.arc(cx, cy, rad, 0, 7); ctx.fill(); ctx.strokeStyle='#d96a22'; ctx.lineWidth=2; ctx.stroke();
+  ctx.fillStyle='#fff7ec'; BW.roundRect(ctx, cx-rad*0.62, cy-rad*0.5, rad*1.24, rad*0.62, rad*0.25); ctx.fill();
+  ctx.fillStyle='#2b2b2b'; ctx.beginPath(); ctx.arc(cx-rad*0.27, cy-rad*0.18, rad*0.12, 0, 7); ctx.arc(cx+rad*0.33, cy-rad*0.18, rad*0.12, 0, 7); ctx.fill();
+  ctx.strokeStyle='#2e3238'; ctx.lineWidth=2; ctx.beginPath(); ctx.moveTo(cx, cy-rad); ctx.lineTo(cx, cy-rad*1.35); ctx.stroke();
+  ctx.fillStyle='#3bb273'; ctx.beginPath(); ctx.arc(cx, cy-rad*1.42, 4, 0, 7); ctx.fill();
+  BW.text(ctx, 'PIP', cx, cy+rad*0.42, 11, '#7a3d10', 800);
+}
+document.getElementById('clockIn').addEventListener('click', function(){ wake(); story.style.display='none'; save('botwarehouse.story', 1); cue('start'); });
+if(!load('botwarehouse.story', 0)) showStory();
+BW.showStory = showStory;
+BW.design = {cue:cue, CUES:CUES, fxAt:fxAt, showStory:showStory, get muted(){ return muted; }};
 })();
 </script>
 </body>
